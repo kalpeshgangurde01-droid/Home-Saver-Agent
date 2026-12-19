@@ -1,18 +1,18 @@
 import { and, asc, desc, eq, gte, lte, sql } from 'drizzle-orm';
-import { db } from '../db/index.ts';
+import { db, getDbConfig } from '../db/index.ts';
 import {
-  aiRateLimits,
   chatMessages,
   groceryOrders,
   householdSettings,
+  households,
   inventoryItems,
   itemEvents,
   notificationsSent,
   paymentHistory,
   payments,
   priceHistory,
+  rateLimits,
   shoppingListItems,
-  users,
 } from '../db/schema.ts';
 import {
   addDaysISO,
@@ -27,45 +27,64 @@ import {
   toYearlyEquivalent,
   type StapleItem,
 } from '../shared/types.ts';
-import { DEFAULT_STAPLES, ensureUserSettingsAndSeed } from './seed.ts';
+import { DEFAULT_STAPLES } from './seed.ts';
 
 const dbErr = (label: string, error: unknown): never => {
   console.error(`[DB] ${label}:`, error);
+  const cfg = getDbConfig();
+  if (!cfg.host || !cfg.user || !cfg.password || !cfg.database) {
+    throw new Error(
+      'Database environment variables are missing. Configure SQL_HOST, SQL_DB_NAME, SQL_USER, and SQL_PASSWORD (or Vercel POSTGRES_* variables) and redeploy.',
+      { cause: error },
+    );
+  }
+  const pgCode =
+    (error as { code?: string; cause?: { code?: string } } | null)?.code ??
+    (error as { cause?: { code?: string } } | null)?.cause?.code ??
+    '';
+  const msg = error instanceof Error ? error.message : '';
+
+  if (pgCode === '42P01' || /does not exist/i.test(msg)) {
+    throw new Error(
+      'Database tables have not been created yet. Run drizzle/init.sql or push the Drizzle schema once against your PostgreSQL database.',
+      { cause: error },
+    );
+  }
+  if (pgCode === '28P01' || pgCode === '28000' || /password|ssl|pg_hba/i.test(msg)) {
+    throw new Error(
+      'Database sign-in or SSL failed. Check SQL_USER, SQL_PASSWORD, and set SQL_SSL=true for hosted PostgreSQL.',
+      { cause: error },
+    );
+  }
+  if (
+    pgCode === 'ECONNREFUSED' ||
+    pgCode === 'ENOTFOUND' ||
+    pgCode === 'ETIMEDOUT' ||
+    /ECONNREFUSED|ENOTFOUND|timeout/i.test(msg)
+  ) {
+    throw new Error(
+      'Could not connect to the database server. Check SQL_HOST, SQL_PORT, and SQL_SSL settings.',
+      { cause: error },
+    );
+  }
   throw new Error('Could not complete the database request. Please try again.', { cause: error });
 };
 
-export async function getOrCreateUser(uid: string, email: string, displayName?: string | null) {
-  try {
-    const result = await db
-      .insert(users)
-      .values({ uid, email, displayName: displayName ?? null })
-      .onConflictDoUpdate({
-        target: users.uid,
-        set: { email, displayName: displayName ?? null },
-      })
-      .returning();
-    const user = result[0];
-    await ensureUserSettingsAndSeed(user.id, email);
-    return user;
-  } catch (error) {
-    return dbErr('getOrCreateUser', error);
-  }
-}
-
-export async function checkAndIncrementRateLimit(
-  userId: number,
+export async function checkScopedRateLimit(
+  scope: 'household' | 'ip',
+  scopeKey: string,
   route: string,
-  maxPerHour = 45,
+  maxPerHour: number,
 ): Promise<{ allowed: boolean; remaining: number }> {
   try {
     const windowKey = new Date().toISOString().slice(0, 13); // YYYY-MM-DDTHH
     const [row] = await db
-      .insert(aiRateLimits)
-      .values({ userId, route, windowKey, count: 1, updatedAt: new Date() })
+      .insert(rateLimits)
+      .values({ scope, scopeKey, route, windowKey, count: 1, updatedAt: new Date() })
       .onConflictDoUpdate({
-        target: [aiRateLimits.userId, aiRateLimits.route, aiRateLimits.windowKey],
+        target: [rateLimits.scope, rateLimits.scopeKey, rateLimits.route, rateLimits.windowKey],
         set: {
-          count: sql`${aiRateLimits.count} + 1`,
+          count: sql`${rateLimits.count} + 1`,
           updatedAt: new Date(),
         },
       })
@@ -80,93 +99,167 @@ export async function checkAndIncrementRateLimit(
   }
 }
 
-export async function getUserSettings(userId: number, fallbackEmail = '') {
+export async function getScopedRateLimitCount(
+  scope: 'household' | 'ip',
+  scopeKey: string,
+  route: string,
+): Promise<number> {
   try {
+    const windowKey = new Date().toISOString().slice(0, 13); // YYYY-MM-DDTHH
     const [row] = await db
-      .select()
-      .from(householdSettings)
-      .where(eq(householdSettings.userId, userId))
+      .select({ count: rateLimits.count })
+      .from(rateLimits)
+      .where(
+        and(
+          eq(rateLimits.scope, scope),
+          eq(rateLimits.scopeKey, scopeKey),
+          eq(rateLimits.route, route),
+          eq(rateLimits.windowKey, windowKey),
+        ),
+      )
       .limit(1);
-    if (!row) {
-      return {
-        diet: 'veg' as const,
-        allergies: [] as string[],
-        staples: DEFAULT_STAPLES as StapleItem[],
-        reminderEmailEnabled: true,
-        reminderEmail: fallbackEmail,
-        reminderTimeIst: '09:00',
-        monthlyReportEnabled: true,
-      };
-    }
-    return {
-      diet: (row.diet === 'non-veg' || row.diet === 'egg' ? row.diet : 'veg') as 'veg' | 'egg' | 'non-veg',
-      allergies: Array.isArray(row.allergies) ? row.allergies : [],
-      staples: Array.isArray(row.staples) ? row.staples : DEFAULT_STAPLES,
-      reminderEmailEnabled: row.reminderEmailEnabled,
-      reminderEmail: row.reminderEmail || fallbackEmail,
-      reminderTimeIst: row.reminderTimeIst || '09:00',
-      monthlyReportEnabled: row.monthlyReportEnabled,
-    };
+    return row?.count ?? 0;
   } catch (error) {
-    return dbErr('getUserSettings', error);
+    console.error('[DB] getScopedRateLimitCount error:', error);
+    return 0;
   }
 }
 
-export async function updateUserSettings(
-  userId: number,
+export async function checkAiRateLimit(
+  householdId: string,
+  clientIp: string,
+  route: string,
+  maxPerHousehold = 45,
+  maxPerIp = 90,
+): Promise<{ allowed: boolean }> {
+  const [hLim, ipLim] = await Promise.all([
+    checkScopedRateLimit('household', householdId, route, maxPerHousehold),
+    checkScopedRateLimit('ip', clientIp || 'unknown', route, maxPerIp),
+  ]);
+  return { allowed: hLim.allowed && ipLim.allowed };
+}
+
+export async function getHouseholdByCode(rawCode: string) {
+  try {
+    const normalized = rawCode.trim().toUpperCase();
+    const [row] = await db
+      .select()
+      .from(households)
+      .where(eq(households.householdCode, normalized))
+      .limit(1);
+    return row ?? null;
+  } catch (error) {
+    return dbErr('getHouseholdByCode', error);
+  }
+}
+
+export async function clearAllHouseholdData(householdId: string) {
+  try {
+    await Promise.all([
+      db.delete(chatMessages).where(eq(chatMessages.householdId, householdId)),
+      db.delete(notificationsSent).where(eq(notificationsSent.householdId, householdId)),
+      db.delete(shoppingListItems).where(eq(shoppingListItems.householdId, householdId)),
+      db.delete(priceHistory).where(eq(priceHistory.householdId, householdId)),
+      db.delete(groceryOrders).where(eq(groceryOrders.householdId, householdId)),
+      db.delete(itemEvents).where(eq(itemEvents.householdId, householdId)),
+      db.delete(inventoryItems).where(eq(inventoryItems.householdId, householdId)),
+      db.delete(paymentHistory).where(eq(paymentHistory.householdId, householdId)),
+      db.delete(payments).where(eq(payments.householdId, householdId)),
+    ]);
+    await db
+      .update(householdSettings)
+      .set({
+        diet: 'veg',
+        allergies: [],
+        staples: DEFAULT_STAPLES,
+        updatedAt: new Date(),
+      })
+      .where(eq(householdSettings.householdId, householdId));
+    return true;
+  } catch (error) {
+    return dbErr('clearAllHouseholdData', error);
+  }
+}
+
+export async function getHouseholdSettingsFull(householdId: string) {
+  try {
+    const [[hh], [st]] = await Promise.all([
+      db.select().from(households).where(eq(households.id, householdId)).limit(1),
+      db.select().from(householdSettings).where(eq(householdSettings.householdId, householdId)).limit(1),
+    ]);
+    return {
+      name: hh?.name ?? 'My Household',
+      householdCode: hh?.householdCode ?? '',
+      reminderEmail: hh?.reminderEmail ?? '',
+      remindersOn: hh?.remindersOn ?? false,
+      monthlyReportOn: hh?.monthlyReportOn ?? false,
+      diet: (st?.diet === 'non-veg' || st?.diet === 'egg' ? st.diet : 'veg') as 'veg' | 'egg' | 'non-veg',
+      allergies: Array.isArray(st?.allergies) ? st.allergies : [],
+      staples: Array.isArray(st?.staples) ? st.staples : DEFAULT_STAPLES,
+    };
+  } catch (error) {
+    return dbErr('getHouseholdSettingsFull', error);
+  }
+}
+
+export async function updateHouseholdSettingsFull(
+  householdId: string,
   input: {
+    name: string;
     diet: 'veg' | 'egg' | 'non-veg';
     allergies: string[];
     staples: StapleItem[];
-    reminderEmailEnabled: boolean;
     reminderEmail: string;
-    reminderTimeIst: string;
-    monthlyReportEnabled: boolean;
+    remindersOn: boolean;
+    monthlyReportOn: boolean;
   },
 ) {
   try {
-    const [row] = await db
+    await db
+      .update(households)
+      .set({
+        name: input.name.trim() || 'My Household',
+        reminderEmail: input.reminderEmail.trim() || null,
+        remindersOn: Boolean(input.remindersOn),
+        monthlyReportOn: Boolean(input.monthlyReportOn),
+        lastSeenAt: new Date(),
+      })
+      .where(eq(households.id, householdId));
+
+    await db
       .insert(householdSettings)
       .values({
-        userId,
+        householdId,
         diet: input.diet,
         allergies: input.allergies,
         staples: input.staples,
-        reminderEmailEnabled: input.reminderEmailEnabled,
-        reminderEmail: input.reminderEmail,
-        reminderTimeIst: input.reminderTimeIst,
-        monthlyReportEnabled: input.monthlyReportEnabled,
         updatedAt: new Date(),
       })
       .onConflictDoUpdate({
-        target: householdSettings.userId,
+        target: householdSettings.householdId,
         set: {
           diet: input.diet,
           allergies: input.allergies,
           staples: input.staples,
-          reminderEmailEnabled: input.reminderEmailEnabled,
-          reminderEmail: input.reminderEmail,
-          reminderTimeIst: input.reminderTimeIst,
-          monthlyReportEnabled: input.monthlyReportEnabled,
           updatedAt: new Date(),
         },
-      })
-      .returning();
-    return row;
+      });
+
+    return await getHouseholdSettingsFull(householdId);
   } catch (error) {
-    return dbErr('updateUserSettings', error);
+    return dbErr('updateHouseholdSettingsFull', error);
   }
 }
 
 export async function listPayments(
-  userId: number,
+  householdId: string,
   filter?: { category?: string; status?: 'overdue' | 'due_7' | 'due_30' | 'all' | 'inactive' },
 ) {
   try {
     const rows = await db
       .select()
       .from(payments)
-      .where(eq(payments.userId, userId))
+      .where(eq(payments.householdId, householdId))
       .orderBy(asc(payments.nextDueDate), asc(payments.name));
 
     const today = getTodayIST();
@@ -189,7 +282,7 @@ export async function listPayments(
 }
 
 export async function createPayment(
-  userId: number,
+  householdId: string,
   data: {
     name: string;
     category: string;
@@ -206,7 +299,7 @@ export async function createPayment(
     const [row] = await db
       .insert(payments)
       .values({
-        userId,
+        householdId,
         name: data.name.trim(),
         category: data.category,
         amount: data.amount,
@@ -227,7 +320,7 @@ export async function createPayment(
 }
 
 export async function updatePayment(
-  userId: number,
+  householdId: string,
   paymentId: number,
   patch: Partial<{
     name: string;
@@ -247,7 +340,7 @@ export async function updatePayment(
     const [row] = await db
       .update(payments)
       .set(patch)
-      .where(and(eq(payments.id, paymentId), eq(payments.userId, userId)))
+      .where(and(eq(payments.id, paymentId), eq(payments.householdId, householdId)))
       .returning();
     return row ?? null;
   } catch (error) {
@@ -255,11 +348,11 @@ export async function updatePayment(
   }
 }
 
-export async function deletePayment(userId: number, paymentId: number) {
+export async function deletePayment(householdId: string, paymentId: number) {
   try {
     const [row] = await db
       .delete(payments)
-      .where(and(eq(payments.id, paymentId), eq(payments.userId, userId)))
+      .where(and(eq(payments.id, paymentId), eq(payments.householdId, householdId)))
       .returning();
     return row ?? null;
   } catch (error) {
@@ -268,7 +361,7 @@ export async function deletePayment(userId: number, paymentId: number) {
 }
 
 export async function markPaymentPaid(
-  userId: number,
+  householdId: string,
   paymentId: number,
   paidDate?: string,
   lateFee = 0,
@@ -277,7 +370,7 @@ export async function markPaymentPaid(
     const [existing] = await db
       .select()
       .from(payments)
-      .where(and(eq(payments.id, paymentId), eq(payments.userId, userId)))
+      .where(and(eq(payments.id, paymentId), eq(payments.householdId, householdId)))
       .limit(1);
 
     if (!existing) return null;
@@ -286,7 +379,7 @@ export async function markPaymentPaid(
     const wasLate = daysBetweenISO(existing.nextDueDate, today) > 0;
 
     await db.insert(paymentHistory).values({
-      userId,
+      householdId,
       paymentId: existing.id,
       paidDate: today,
       amount: existing.amount,
@@ -305,7 +398,7 @@ export async function markPaymentPaid(
         nextDueDate: nextDue,
         isActive: isOneTime ? false : true,
       })
-      .where(and(eq(payments.id, paymentId), eq(payments.userId, userId)))
+      .where(and(eq(payments.id, paymentId), eq(payments.householdId, householdId)))
       .returning();
 
     return { payment: updated, wasLate, paidDate: today, nextDueDate: nextDue };
@@ -342,9 +435,9 @@ function getCancelSteps(name: string): { steps: string[]; confident: boolean } {
   };
 }
 
-export async function findUnusedSubscriptions(userId: number, minDaysUnused = 30) {
+export async function findUnusedSubscriptions(householdId: string, minDaysUnused = 30) {
   try {
-    const all = await listPayments(userId, { status: 'all' });
+    const all = await listPayments(householdId, { status: 'all' });
     const today = getTodayIST();
     const subCategories = new Set(['OTT', 'Gym', 'Cloud storage', 'App', 'Delivery membership']);
 
@@ -378,28 +471,16 @@ export async function findUnusedSubscriptions(userId: number, minDaysUnused = 30
   }
 }
 
-export async function findDuplicateSubscriptions(userId: number) {
+export async function findDuplicateSubscriptions(householdId: string) {
   try {
-    const all = await listPayments(userId, { status: 'all' });
+    const all = await listPayments(householdId, { status: 'all' });
     const groups: Array<{ groupLabel: string; reason: string; items: typeof all; potentialYearlySaving: number }> = [];
 
     const rules: Array<{ label: string; test: (name: string, cat: string) => boolean }> = [
-      {
-        label: 'Music streaming',
-        test: (n) => /spotify|apple music|yt music|youtube music|gaana|jiosaavn|wynk|amazon music/.test(n),
-      },
-      {
-        label: 'Cloud storage',
-        test: (n, c) => c === 'Cloud storage' || /icloud|google one|dropbox|onedrive/.test(n),
-      },
-      {
-        label: 'Video OTT',
-        test: (n) => /netflix|prime video|hotstar|jiohotstar|jiocinema|sonyliv|zee5/.test(n),
-      },
-      {
-        label: 'Grocery delivery pass',
-        test: (n, c) => c === 'Delivery membership' || /zepto pass|swiggy one|bbstar|bigbasket|blinkit/.test(n),
-      },
+      { label: 'Music streaming', test: (n) => /spotify|apple music|yt music|youtube music|gaana|jiosaavn|wynk|amazon music/.test(n) },
+      { label: 'Cloud storage', test: (n, c) => c === 'Cloud storage' || /icloud|google one|dropbox|onedrive/.test(n) },
+      { label: 'Video OTT', test: (n) => /netflix|prime video|hotstar|jiohotstar|jiocinema|sonyliv|zee5/.test(n) },
+      { label: 'Grocery delivery pass', test: (n, c) => c === 'Delivery membership' || /zepto pass|swiggy one|bbstar|bigbasket|blinkit/.test(n) },
     ];
 
     for (const rule of rules) {
@@ -427,14 +508,14 @@ export async function findDuplicateSubscriptions(userId: number) {
 }
 
 export async function listInventory(
-  userId: number,
+  householdId: string,
   filter?: { storage?: string; category?: string; expiringWithinDays?: number; includeInactive?: boolean },
 ) {
   try {
     const rows = await db
       .select()
       .from(inventoryItems)
-      .where(eq(inventoryItems.userId, userId))
+      .where(eq(inventoryItems.householdId, householdId))
       .orderBy(asc(inventoryItems.expiryDate), asc(inventoryItems.name));
 
     const today = getTodayIST();
@@ -458,34 +539,6 @@ export async function listInventory(
   }
 }
 
-export async function checkItemAtHome(userId: number, queryName: string) {
-  try {
-    const norm = normalizeItemName(queryName);
-    const items = await listInventory(userId);
-    const today = getTodayIST();
-
-    const matches = items.filter((item) => {
-      const n = item.normalizedName;
-      const lower = item.name.toLowerCase();
-      return (
-        (norm && (n.includes(norm) || norm.includes(n))) ||
-        lower.includes(queryName.toLowerCase())
-      );
-    });
-
-    return matches.map((m) => {
-      const daysLeft = m.expiryDate ? daysBetweenISO(today, m.expiryDate) : null;
-      return {
-        ...m,
-        daysUntilExpiry: daysLeft,
-        warningText: formatHomeWarning(m.qty, m.unit, m.name, daysLeft, m.expiryIsEstimated),
-      };
-    });
-  } catch (error) {
-    return dbErr('checkItemAtHome', error);
-  }
-}
-
 function formatHomeWarning(
   qty: number,
   unit: string,
@@ -502,8 +555,33 @@ function formatHomeWarning(
   return `${base} at home.`;
 }
 
+export async function checkItemAtHome(householdId: string, queryName: string) {
+  try {
+    const norm = normalizeItemName(queryName);
+    const items = await listInventory(householdId);
+    const today = getTodayIST();
+
+    const matches = items.filter((item) => {
+      const n = item.normalizedName;
+      const lower = item.name.toLowerCase();
+      return (norm && (n.includes(norm) || norm.includes(n))) || lower.includes(queryName.toLowerCase());
+    });
+
+    return matches.map((m) => {
+      const daysLeft = m.expiryDate ? daysBetweenISO(today, m.expiryDate) : null;
+      return {
+        ...m,
+        daysUntilExpiry: daysLeft,
+        warningText: formatHomeWarning(m.qty, m.unit, m.name, daysLeft, m.expiryIsEstimated),
+      };
+    });
+  } catch (error) {
+    return dbErr('checkItemAtHome', error);
+  }
+}
+
 export async function addInventoryItems(
-  userId: number,
+  householdId: string,
   items: Array<{
     name: string;
     category: string;
@@ -537,7 +615,7 @@ export async function addInventoryItems(
       const [row] = await db
         .insert(inventoryItems)
         .values({
-          userId,
+          householdId,
           name: item.name.trim(),
           normalizedName: norm,
           category: item.category || 'Other',
@@ -554,7 +632,7 @@ export async function addInventoryItems(
         .returning();
 
       await db.insert(itemEvents).values({
-        userId,
+        householdId,
         itemId: row.id,
         type: 'added',
         qty: row.qty,
@@ -565,7 +643,7 @@ export async function addInventoryItems(
 
       if (price > 0) {
         await db.insert(priceHistory).values({
-          userId,
+          householdId,
           itemName: row.name,
           normalizedName: norm,
           platform,
@@ -586,7 +664,7 @@ export async function addInventoryItems(
           : inserted.reduce((acc, i) => acc + i.price, 0);
       if (total > 0) {
         await db.insert(groceryOrders).values({
-          userId,
+          householdId,
           platform: orderMeta.platform || inserted[0]?.platform || 'Other',
           orderDate: orderMeta.orderDate || today,
           total,
@@ -604,7 +682,7 @@ export async function addInventoryItems(
 }
 
 export async function updateInventoryItemAction(
-  userId: number,
+  householdId: string,
   itemId: number,
   action: 'used_up' | 'used_some' | 'wasted',
   qty?: number,
@@ -614,7 +692,7 @@ export async function updateInventoryItemAction(
     const [item] = await db
       .select()
       .from(inventoryItems)
-      .where(and(eq(inventoryItems.id, itemId), eq(inventoryItems.userId, userId)))
+      .where(and(eq(inventoryItems.id, itemId), eq(inventoryItems.householdId, householdId)))
       .limit(1);
 
     if (!item) return null;
@@ -628,10 +706,10 @@ export async function updateInventoryItemAction(
       const [updated] = await db
         .update(inventoryItems)
         .set({ qty: 0, status: 'used_up' })
-        .where(and(eq(inventoryItems.id, itemId), eq(inventoryItems.userId, userId)))
+        .where(and(eq(inventoryItems.id, itemId), eq(inventoryItems.householdId, householdId)))
         .returning();
       await db.insert(itemEvents).values({
-        userId,
+        householdId,
         itemId,
         type: 'used',
         qty: item.qty,
@@ -647,15 +725,11 @@ export async function updateInventoryItemAction(
       const newPrice = Math.max(0, Number((item.price - valueEstimate).toFixed(2)));
       const [updated] = await db
         .update(inventoryItems)
-        .set({
-          qty: newQty,
-          price: newPrice,
-          status: newQty <= 0 ? 'used_up' : 'active',
-        })
-        .where(and(eq(inventoryItems.id, itemId), eq(inventoryItems.userId, userId)))
+        .set({ qty: newQty, price: newPrice, status: newQty <= 0 ? 'used_up' : 'active' })
+        .where(and(eq(inventoryItems.id, itemId), eq(inventoryItems.householdId, householdId)))
         .returning();
       await db.insert(itemEvents).values({
-        userId,
+        householdId,
         itemId,
         type: 'used',
         qty: usedQty,
@@ -666,7 +740,6 @@ export async function updateInventoryItemAction(
       return updated;
     }
 
-    // wasted
     const remainingQty = qty && qty > 0 && qty < item.qty ? Number((item.qty - qty).toFixed(2)) : 0;
     const [updated] = await db
       .update(inventoryItems)
@@ -675,11 +748,11 @@ export async function updateInventoryItemAction(
         price: remainingQty > 0 ? Math.max(0, item.price - valueEstimate) : item.price,
         status: remainingQty > 0 ? 'active' : 'wasted',
       })
-      .where(and(eq(inventoryItems.id, itemId), eq(inventoryItems.userId, userId)))
+      .where(and(eq(inventoryItems.id, itemId), eq(inventoryItems.householdId, householdId)))
       .returning();
 
     await db.insert(itemEvents).values({
-      userId,
+      householdId,
       itemId,
       type: 'wasted',
       qty: usedQty,
@@ -695,7 +768,7 @@ export async function updateInventoryItemAction(
 }
 
 export async function editInventoryItem(
-  userId: number,
+  householdId: string,
   itemId: number,
   patch: Partial<{
     name: string;
@@ -717,7 +790,7 @@ export async function editInventoryItem(
     const [updated] = await db
       .update(inventoryItems)
       .set(updatePayload)
-      .where(and(eq(inventoryItems.id, itemId), eq(inventoryItems.userId, userId)))
+      .where(and(eq(inventoryItems.id, itemId), eq(inventoryItems.householdId, householdId)))
       .returning();
     return updated ?? null;
   } catch (error) {
@@ -725,12 +798,12 @@ export async function editInventoryItem(
   }
 }
 
-export async function getPriceLogSummary(userId: number) {
+export async function getPriceLogSummary(householdId: string) {
   try {
     const rows = await db
       .select()
       .from(priceHistory)
-      .where(eq(priceHistory.userId, userId))
+      .where(eq(priceHistory.householdId, householdId))
       .orderBy(desc(priceHistory.date), desc(priceHistory.id));
 
     const map = new Map<
@@ -757,7 +830,8 @@ export async function getPriceLogSummary(userId: number) {
         });
       } else {
         existing.historyCount += 1;
-        const lowUnitPrice = existing.lowestPaid.qty > 0 ? existing.lowestPaid.price / existing.lowestPaid.qty : existing.lowestPaid.price;
+        const lowUnitPrice =
+          existing.lowestPaid.qty > 0 ? existing.lowestPaid.price / existing.lowestPaid.qty : existing.lowestPaid.price;
         if (unitPrice < lowUnitPrice) {
           existing.lowestPaid = { price: r.price, platform: r.platform, qty: r.qty, unit: r.unit, date: r.date };
         }
@@ -770,16 +844,16 @@ export async function getPriceLogSummary(userId: number) {
   }
 }
 
-export async function listShoppingListWithWarnings(userId: number) {
+export async function listShoppingListWithWarnings(householdId: string) {
   try {
     const [items, inventory, prices] = await Promise.all([
       db
         .select()
         .from(shoppingListItems)
-        .where(eq(shoppingListItems.userId, userId))
+        .where(eq(shoppingListItems.householdId, householdId))
         .orderBy(asc(shoppingListItems.isChecked), asc(shoppingListItems.category), asc(shoppingListItems.name)),
-      listInventory(userId),
-      getPriceLogSummary(userId),
+      listInventory(householdId),
+      getPriceLogSummary(householdId),
     ]);
 
     const today = getTodayIST();
@@ -814,7 +888,7 @@ export async function listShoppingListWithWarnings(userId: number) {
 }
 
 export async function addShoppingListItem(
-  userId: number,
+  householdId: string,
   input: { name: string; qty?: number; unit?: string; category?: string; source?: string; notes?: string | null },
 ) {
   try {
@@ -822,7 +896,7 @@ export async function addShoppingListItem(
     const [row] = await db
       .insert(shoppingListItems)
       .values({
-        userId,
+        householdId,
         name: input.name.trim(),
         normalizedName: norm,
         qty: input.qty && input.qty > 0 ? input.qty : 1,
@@ -834,7 +908,7 @@ export async function addShoppingListItem(
       })
       .returning();
 
-    const homeMatches = await checkItemAtHome(userId, input.name);
+    const homeMatches = await checkItemAtHome(householdId, input.name);
     return {
       item: row,
       warning: homeMatches.length > 0 ? homeMatches[0].warningText : null,
@@ -846,7 +920,7 @@ export async function addShoppingListItem(
 }
 
 export async function toggleOrDeleteShoppingItem(
-  userId: number,
+  householdId: string,
   itemId: number,
   action: 'toggle' | 'delete',
   isChecked?: boolean,
@@ -855,13 +929,13 @@ export async function toggleOrDeleteShoppingItem(
     if (action === 'delete') {
       await db
         .delete(shoppingListItems)
-        .where(and(eq(shoppingListItems.id, itemId), eq(shoppingListItems.userId, userId)));
+        .where(and(eq(shoppingListItems.id, itemId), eq(shoppingListItems.householdId, householdId)));
       return { deleted: true };
     }
     const [updated] = await db
       .update(shoppingListItems)
       .set({ isChecked: Boolean(isChecked) })
-      .where(and(eq(shoppingListItems.id, itemId), eq(shoppingListItems.userId, userId)))
+      .where(and(eq(shoppingListItems.id, itemId), eq(shoppingListItems.householdId, householdId)))
       .returning();
     return { item: updated ?? null };
   } catch (error) {
@@ -869,12 +943,12 @@ export async function toggleOrDeleteShoppingItem(
   }
 }
 
-export async function buildShoppingListFromStaples(userId: number) {
+export async function buildShoppingListFromStaples(householdId: string) {
   try {
     const [settings, inventory, existingList] = await Promise.all([
-      getUserSettings(userId),
-      listInventory(userId),
-      db.select().from(shoppingListItems).where(eq(shoppingListItems.userId, userId)),
+      getHouseholdSettingsFull(householdId),
+      listInventory(householdId),
+      db.select().from(shoppingListItems).where(eq(shoppingListItems.householdId, householdId)),
     ]);
 
     const added: Array<{ name: string; qty: number; unit: string; category: string }> = [];
@@ -903,7 +977,7 @@ export async function buildShoppingListFromStaples(userId: number) {
 
         if (shortfall > 0) {
           await db.insert(shoppingListItems).values({
-            userId,
+            householdId,
             name: staple.name,
             normalizedName: sNorm,
             qty: shortfall,
@@ -918,14 +992,14 @@ export async function buildShoppingListFromStaples(userId: number) {
       }
     }
 
-    const updatedList = await listShoppingListWithWarnings(userId);
+    const updatedList = await listShoppingListWithWarnings(householdId);
     return { added, list: updatedList };
   } catch (error) {
     return dbErr('buildShoppingListFromStaples', error);
   }
 }
 
-export async function getSpendSummary(userId: number, monthPrefix?: string) {
+export async function getSpendSummary(householdId: string, monthPrefix?: string) {
   try {
     const today = getTodayIST();
     const targetMonth = monthPrefix && /^\d{4}-\d{2}$/.test(monthPrefix) ? monthPrefix : today.slice(0, 7);
@@ -946,18 +1020,18 @@ export async function getSpendSummary(userId: number, monthPrefix?: string) {
         .innerJoin(payments, eq(paymentHistory.paymentId, payments.id))
         .where(
           and(
-            eq(paymentHistory.userId, userId),
+            eq(paymentHistory.householdId, householdId),
             gte(paymentHistory.paidDate, start),
             lte(paymentHistory.paidDate, end),
           ),
         ),
-      listPayments(userId, { status: 'all' }),
+      listPayments(householdId, { status: 'all' }),
       db
         .select()
         .from(groceryOrders)
         .where(
           and(
-            eq(groceryOrders.userId, userId),
+            eq(groceryOrders.householdId, householdId),
             gte(groceryOrders.orderDate, start),
             lte(groceryOrders.orderDate, end),
           ),
@@ -974,7 +1048,7 @@ export async function getSpendSummary(userId: number, monthPrefix?: string) {
         .innerJoin(inventoryItems, eq(itemEvents.itemId, inventoryItems.id))
         .where(
           and(
-            eq(itemEvents.userId, userId),
+            eq(itemEvents.householdId, householdId),
             eq(itemEvents.type, 'wasted'),
             gte(itemEvents.date, start),
             lte(itemEvents.date, end),
@@ -988,11 +1062,8 @@ export async function getSpendSummary(userId: number, monthPrefix?: string) {
     const byCategory: Record<string, number> = {};
 
     for (const r of paidRows) {
-      if (subCategories.has(r.category)) {
-        subscriptionsPaid += r.amount;
-      } else {
-        billsPaid += r.amount;
-      }
+      if (subCategories.has(r.category)) subscriptionsPaid += r.amount;
+      else billsPaid += r.amount;
       byCategory[r.category] = (byCategory[r.category] ?? 0) + r.amount;
     }
 
@@ -1033,23 +1104,21 @@ export async function getSpendSummary(userId: number, monthPrefix?: string) {
   }
 }
 
-export async function checkDeliveryMembershipValue(userId: number, membershipId?: number) {
+export async function checkDeliveryMembershipValue(householdId: string, membershipId?: number) {
   try {
-    const allPayments = await listPayments(userId, { status: 'all' });
+    const allPayments = await listPayments(householdId, { status: 'all' });
     const memberships = allPayments.filter(
       (p) =>
         p.category === 'Delivery membership' ||
         /zepto pass|swiggy one|blinkit|bigbasket|bbstar/i.test(p.name),
     );
-    const selected = membershipId
-      ? memberships.filter((m) => m.id === membershipId)
-      : memberships;
+    const selected = membershipId ? memberships.filter((m) => m.id === membershipId) : memberships;
 
     const thirtyDaysAgo = addDaysISO(getTodayIST(), -30);
     const orders = await db
       .select()
       .from(groceryOrders)
-      .where(and(eq(groceryOrders.userId, userId), gte(groceryOrders.orderDate, thirtyDaysAgo)));
+      .where(and(eq(groceryOrders.householdId, householdId), gte(groceryOrders.orderDate, thirtyDaysAgo)));
 
     return selected.map((m) => {
       const mLower = m.name.toLowerCase();
@@ -1089,16 +1158,16 @@ export async function checkDeliveryMembershipValue(userId: number, membershipId?
   }
 }
 
-export async function getHomeDashboard(userId: number) {
+export async function getHomeDashboard(householdId: string) {
   try {
     const today = getTodayIST();
     const [allPayments, inventory, spend, unusedInfo, duplicates, memberships] = await Promise.all([
-      listPayments(userId, { status: 'all' }),
-      listInventory(userId),
-      getSpendSummary(userId),
-      findUnusedSubscriptions(userId, 30),
-      findDuplicateSubscriptions(userId),
-      checkDeliveryMembershipValue(userId),
+      listPayments(householdId, { status: 'all' }),
+      listInventory(householdId),
+      getSpendSummary(householdId),
+      findUnusedSubscriptions(householdId, 30),
+      findDuplicateSubscriptions(householdId),
+      checkDeliveryMembershipValue(householdId),
     ]);
 
     const overdueBills = allPayments.filter((p) => daysBetweenISO(today, p.nextDueDate) < 0);
@@ -1113,6 +1182,7 @@ export async function getHomeDashboard(userId: number) {
 
     return {
       today,
+      isEmpty: allPayments.length === 0 && inventory.length === 0,
       overdueBills,
       dueIn7Days,
       expiringIn3Days,
@@ -1127,16 +1197,15 @@ export async function getHomeDashboard(userId: number) {
   }
 }
 
-export async function getMonthlyReport(userId: number, month?: string) {
+export async function getMonthlyReport(householdId: string, month?: string) {
   try {
     const [spend, unusedInfo, duplicates, memberships] = await Promise.all([
-      getSpendSummary(userId, month),
-      findUnusedSubscriptions(userId, 30),
-      findDuplicateSubscriptions(userId),
-      checkDeliveryMembershipValue(userId),
+      getSpendSummary(householdId, month),
+      findUnusedSubscriptions(householdId, 30),
+      findDuplicateSubscriptions(householdId),
+      checkDeliveryMembershipValue(householdId),
     ]);
 
-    // Estimate late fees avoided (e.g., typical credit card/utility fee avoided per on-time bill paid)
     const lateFeesAvoidedEstimate = spend.onTimeCount * 250;
 
     return {
@@ -1166,12 +1235,12 @@ export async function getMonthlyReport(userId: number, month?: string) {
   }
 }
 
-export async function listChatHistory(userId: number) {
+export async function listChatHistory(householdId: string) {
   try {
     const rows = await db
       .select()
       .from(chatMessages)
-      .where(eq(chatMessages.userId, userId))
+      .where(eq(chatMessages.householdId, householdId))
       .orderBy(asc(chatMessages.createdAt), asc(chatMessages.id))
       .limit(60);
     return rows.map((r) => ({
@@ -1188,7 +1257,7 @@ export async function listChatHistory(userId: number) {
 }
 
 export async function saveChatMessage(
-  userId: number,
+  householdId: string,
   role: 'user' | 'assistant',
   content: string,
   proposals: unknown[] = [],
@@ -1197,7 +1266,7 @@ export async function saveChatMessage(
   try {
     const [row] = await db
       .insert(chatMessages)
-      .values({ userId, role, content, proposals, toolsUsed })
+      .values({ householdId, role, content, proposals, toolsUsed })
       .returning();
     return row;
   } catch (error) {
@@ -1205,12 +1274,12 @@ export async function saveChatMessage(
   }
 }
 
-export async function markChatProposalSaved(userId: number, messageId: number, proposalId: string) {
+export async function markChatProposalSaved(householdId: string, messageId: number, proposalId: string) {
   try {
     const [msg] = await db
       .select()
       .from(chatMessages)
-      .where(and(eq(chatMessages.id, messageId), eq(chatMessages.userId, userId)))
+      .where(and(eq(chatMessages.id, messageId), eq(chatMessages.householdId, householdId)))
       .limit(1);
     if (!msg || !Array.isArray(msg.proposals)) return null;
     const updated = msg.proposals.map((p) => {
@@ -1220,32 +1289,37 @@ export async function markChatProposalSaved(userId: number, messageId: number, p
     await db
       .update(chatMessages)
       .set({ proposals: updated })
-      .where(and(eq(chatMessages.id, messageId), eq(chatMessages.userId, userId)));
+      .where(and(eq(chatMessages.id, messageId), eq(chatMessages.householdId, householdId)));
     return updated;
   } catch (error) {
     return dbErr('markChatProposalSaved', error);
   }
 }
 
-export async function clearChatHistory(userId: number) {
+export async function clearChatHistory(householdId: string) {
   try {
-    await db.delete(chatMessages).where(eq(chatMessages.userId, userId));
+    await db.delete(chatMessages).where(eq(chatMessages.householdId, householdId));
     return true;
   } catch (error) {
     return dbErr('clearChatHistory', error);
   }
 }
 
-export async function getAllUsersForCron() {
+export async function getHouseholdsForCronBatch(offset: number, limit = 50) {
   try {
-    return await db.select().from(users).orderBy(asc(users.id));
+    return await db
+      .select()
+      .from(households)
+      .orderBy(asc(households.createdAt))
+      .limit(limit)
+      .offset(offset);
   } catch (error) {
-    return dbErr('getAllUsersForCron', error);
+    return dbErr('getHouseholdsForCronBatch', error);
   }
 }
 
 export async function claimNotificationSlot(
-  userId: number,
+  householdId: string,
   refType: string,
   refId: string,
   date: string,
@@ -1254,7 +1328,7 @@ export async function claimNotificationSlot(
   try {
     const inserted = await db
       .insert(notificationsSent)
-      .values({ userId, refType, refId, date, type })
+      .values({ householdId, refType, refId, date, type })
       .onConflictDoNothing()
       .returning();
     return inserted.length > 0;
@@ -1264,10 +1338,10 @@ export async function claimNotificationSlot(
   }
 }
 
-export async function buildDailyDigestForUser(userId: number, dateISO: string) {
+export async function buildDailyDigestForHousehold(householdId: string, dateISO: string) {
   const [allPayments, inventory] = await Promise.all([
-    listPayments(userId, { status: 'all' }),
-    listInventory(userId),
+    listPayments(householdId, { status: 'all' }),
+    listInventory(householdId),
   ]);
 
   const overdueBills = allPayments.filter((p) => daysBetweenISO(dateISO, p.nextDueDate) < 0);

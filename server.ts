@@ -3,29 +3,38 @@ import express, { type Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { z } from 'zod';
-import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
+import {
+  getClientIp,
+  requireHousehold,
+  setHouseholdCookie,
+  verifyCsrfOrigin,
+  type HouseholdRequest,
+} from './src/middleware/household.ts';
 import {
   addInventoryItems,
   addShoppingListItem,
-  buildDailyDigestForUser,
+  buildDailyDigestForHousehold,
   buildShoppingListFromStaples,
-  checkAndIncrementRateLimit,
+  checkAiRateLimit,
   checkDeliveryMembershipValue,
   checkItemAtHome,
+  checkScopedRateLimit,
   claimNotificationSlot,
+  clearAllHouseholdData,
   clearChatHistory,
   createPayment,
   deletePayment,
   editInventoryItem,
   findDuplicateSubscriptions,
   findUnusedSubscriptions,
-  getAllUsersForCron,
   getHomeDashboard,
+  getHouseholdByCode,
+  getHouseholdSettingsFull,
+  getHouseholdsForCronBatch,
   getMonthlyReport,
-  getOrCreateUser,
   getPriceLogSummary,
+  getScopedRateLimitCount,
   getSpendSummary,
-  getUserSettings,
   listChatHistory,
   listInventory,
   listPayments,
@@ -34,9 +43,9 @@ import {
   markPaymentPaid,
   saveChatMessage,
   toggleOrDeleteShoppingItem,
+  updateHouseholdSettingsFull,
   updateInventoryItemAction,
   updatePayment,
-  updateUserSettings,
 } from './src/server/db-queries.ts';
 import { sendEmail } from './src/server/email.ts';
 import {
@@ -47,6 +56,7 @@ import {
   runHomeSaverAgent,
   suggestMealsForUser,
 } from './src/server/gemini.ts';
+import { loadSampleDataForHousehold } from './src/server/seed.ts';
 import {
   BILL_CATEGORIES,
   BILL_CYCLES,
@@ -65,13 +75,14 @@ const __dirname = path.dirname(__filename);
 const app = express();
 app.use(express.json({ limit: '10mb' }));
 
-// Helper to resolve DB user for authenticated Firebase request
-async function resolveUser(req: AuthRequest) {
-  const uid = req.user!.uid;
-  const email = req.user!.email ?? `${uid}@homesaver.local`;
-  const name = typeof req.user!.name === 'string' ? req.user!.name : null;
-  return await getOrCreateUser(uid, email, name);
-}
+// Block cross-origin mutating requests on browser API routes (exempt CRON route)
+app.use('/api', (req, res, next) => {
+  if (req.path === '/cron/daily') {
+    next();
+    return;
+  }
+  verifyCsrfOrigin(req, res, next);
+});
 
 function handleRouteError(res: Response, error: unknown, fallback: string) {
   console.error(`[API] ${fallback}:`, error);
@@ -123,21 +134,30 @@ const inventoryItemBodySchema = z.object({
   platform: z.enum(GROCERY_PLATFORMS).default('Other'),
 });
 
+const emailSchema = z.string().email();
+
 const settingsBodySchema = z.object({
+  name: z.string().min(1).max(120),
   diet: z.enum(['veg', 'egg', 'non-veg']),
   allergies: z.array(z.string().min(1).max(60)).max(30),
-  staples: z.array(
-    z.object({
-      name: z.string().min(1).max(80),
-      minQty: z.number().positive().max(10000),
-      unit: z.enum(KITCHEN_UNITS),
-      category: z.string().max(60),
+  staples: z
+    .array(
+      z.object({
+        name: z.string().min(1).max(80),
+        minQty: z.number().positive().max(10000),
+        unit: z.enum(KITCHEN_UNITS),
+        category: z.string().max(60),
+      }),
+    )
+    .max(50),
+  reminderEmail: z
+    .string()
+    .max(160)
+    .refine((v) => !v.trim() || emailSchema.safeParse(v.trim()).success, {
+      message: 'Enter a valid email address or leave it blank.',
     }),
-  ).max(50),
-  reminderEmailEnabled: z.boolean(),
-  reminderEmail: z.string().max(160),
-  reminderTimeIst: z.string().regex(/^\d{2}:\d{2}$/).default('09:00'),
-  monthlyReportEnabled: z.boolean(),
+  remindersOn: z.boolean(),
+  monthlyReportOn: z.boolean(),
 });
 
 // Public health endpoint
@@ -145,37 +165,117 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, todayIst: getTodayIST() });
 });
 
-// Home Dashboard
-app.get('/api/home', requireAuth, async (req: AuthRequest, res) => {
+// Household session / cookie management (no login)
+app.get('/api/household', requireHousehold, (req: HouseholdRequest, res) => {
+  const hh = req.household!;
+  res.json({
+    household: {
+      name: hh.name,
+      householdCode: hh.householdCode,
+      reminderEmail: hh.reminderEmail ?? '',
+      remindersOn: hh.remindersOn,
+      monthlyReportOn: hh.monthlyReportOn,
+    },
+  });
+});
+
+app.post('/api/household/switch', async (req, res) => {
   try {
-    const user = await resolveUser(req);
-    const data = await getHomeDashboard(user.id);
-    res.json({ user: { email: user.email, displayName: user.displayName }, ...data });
+    const ip = getClientIp(req);
+    const failCount = await getScopedRateLimitCount('ip', ip, 'household_code_fail');
+    if (failCount >= 10) {
+      res.status(429).json({
+        error: 'Too many wrong household code attempts. Please try again in an hour.',
+      });
+      return;
+    }
+
+    const parsed = z.object({ code: z.string().trim().min(4).max(32) }).safeParse(req.body);
+    if (!parsed.success) {
+      await checkScopedRateLimit('ip', ip, 'household_code_fail', 10);
+      res.status(400).json({ error: 'Enter a valid household code (e.g. HS-7K2P-9QXA).' });
+      return;
+    }
+
+    const row = await getHouseholdByCode(parsed.data.code);
+    if (!row) {
+      const limit = await checkScopedRateLimit('ip', ip, 'household_code_fail', 10);
+      if (!limit.allowed) {
+        res.status(429).json({
+          error: 'Too many wrong household code attempts. Please try again in an hour.',
+        });
+        return;
+      }
+      res.status(404).json({ error: 'No household found with that code. Please check and try again.' });
+      return;
+    }
+
+    setHouseholdCookie(req, res, row.id);
+    res.json({
+      ok: true,
+      household: {
+        name: row.name,
+        householdCode: row.householdCode,
+        reminderEmail: row.reminderEmail ?? '',
+        remindersOn: row.remindersOn,
+        monthlyReportOn: row.monthlyReportOn,
+      },
+    });
+  } catch (error) {
+    handleRouteError(res, error, 'Could not switch household.');
+  }
+});
+
+app.post('/api/household/load-sample', requireHousehold, async (req: HouseholdRequest, res) => {
+  try {
+    const result = await loadSampleDataForHousehold(req.household!.id);
+    res.json(result);
+  } catch (error) {
+    handleRouteError(res, error, 'Could not load sample data.');
+  }
+});
+
+app.post('/api/household/clear', requireHousehold, async (req: HouseholdRequest, res) => {
+  try {
+    await clearAllHouseholdData(req.household!.id);
+    res.json({ cleared: true });
+  } catch (error) {
+    handleRouteError(res, error, 'Could not clear household data.');
+  }
+});
+
+// Home Dashboard
+app.get('/api/home', requireHousehold, async (req: HouseholdRequest, res) => {
+  try {
+    const hh = req.household!;
+    const data = await getHomeDashboard(hh.id);
+    res.json({
+      household: { name: hh.name, householdCode: hh.householdCode },
+      ...data,
+    });
   } catch (error) {
     handleRouteError(res, error, 'Could not load dashboard.');
   }
 });
 
 // Settings
-app.get('/api/settings', requireAuth, async (req: AuthRequest, res) => {
+app.get('/api/settings', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
-    const user = await resolveUser(req);
-    const settings = await getUserSettings(user.id, user.email);
+    const settings = await getHouseholdSettingsFull(req.household!.id);
     res.json({ settings });
   } catch (error) {
     handleRouteError(res, error, 'Could not load settings.');
   }
 });
 
-app.put('/api/settings', requireAuth, async (req: AuthRequest, res) => {
+app.put('/api/settings', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
     const parsed = settingsBodySchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid settings data.' });
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid settings data.' });
       return;
     }
-    const user = await resolveUser(req);
-    const settings = await updateUserSettings(user.id, parsed.data);
+    const settings = await updateHouseholdSettingsFull(req.household!.id, parsed.data);
     res.json({ settings });
   } catch (error) {
     handleRouteError(res, error, 'Could not save settings.');
@@ -183,18 +283,19 @@ app.put('/api/settings', requireAuth, async (req: AuthRequest, res) => {
 });
 
 // Module A: Bills & Subscriptions
-app.get('/api/payments', requireAuth, async (req: AuthRequest, res) => {
+app.get('/api/payments', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
-    const user = await resolveUser(req);
+    const householdId = req.household!.id;
     const category = typeof req.query['category'] === 'string' ? req.query['category'] : undefined;
-    const status = typeof req.query['status'] === 'string'
-      ? (req.query['status'] as 'overdue' | 'due_7' | 'due_30' | 'all' | 'inactive')
-      : 'all';
+    const status =
+      typeof req.query['status'] === 'string'
+        ? (req.query['status'] as 'overdue' | 'due_7' | 'due_30' | 'all' | 'inactive')
+        : 'all';
     const [items, unused, duplicates, memberships] = await Promise.all([
-      listPayments(user.id, { category, status }),
-      findUnusedSubscriptions(user.id, 30),
-      findDuplicateSubscriptions(user.id),
-      checkDeliveryMembershipValue(user.id),
+      listPayments(householdId, { category, status }),
+      findUnusedSubscriptions(householdId, 30),
+      findDuplicateSubscriptions(householdId),
+      checkDeliveryMembershipValue(householdId),
     ]);
     res.json({ payments: items, unused, duplicates, memberships });
   } catch (error) {
@@ -202,22 +303,21 @@ app.get('/api/payments', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
-app.post('/api/payments', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/payments', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
     const parsed = paymentBodySchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Please check the payment details and date (YYYY-MM-DD).' });
       return;
     }
-    const user = await resolveUser(req);
-    const created = await createPayment(user.id, parsed.data);
+    const created = await createPayment(req.household!.id, parsed.data);
     res.status(201).json({ payment: created });
   } catch (error) {
     handleRouteError(res, error, 'Could not save payment.');
   }
 });
 
-app.patch('/api/payments/:id', requireAuth, async (req: AuthRequest, res) => {
+app.patch('/api/payments/:id', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
     const id = Number(req.params['id']);
     if (!Number.isInteger(id) || id <= 0) {
@@ -233,12 +333,11 @@ app.patch('/api/payments/:id', requireAuth, async (req: AuthRequest, res) => {
       res.status(400).json({ error: 'Invalid update values.' });
       return;
     }
-    const user = await resolveUser(req);
     const patchData = { ...parsed.data };
     if (patchData.lastUsedStatus === 'used_this_week' || patchData.lastUsedStatus === 'used_this_month') {
       patchData.lastUsedDate = getTodayIST();
     }
-    const updated = await updatePayment(user.id, id, patchData);
+    const updated = await updatePayment(req.household!.id, id, patchData);
     if (!updated) {
       res.status(404).json({ error: 'Payment not found.' });
       return;
@@ -249,15 +348,14 @@ app.patch('/api/payments/:id', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
-app.delete('/api/payments/:id', requireAuth, async (req: AuthRequest, res) => {
+app.delete('/api/payments/:id', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
     const id = Number(req.params['id']);
     if (!Number.isInteger(id) || id <= 0) {
       res.status(400).json({ error: 'Invalid payment ID.' });
       return;
     }
-    const user = await resolveUser(req);
-    const deleted = await deletePayment(user.id, id);
+    const deleted = await deletePayment(req.household!.id, id);
     if (!deleted) {
       res.status(404).json({ error: 'Payment not found.' });
       return;
@@ -268,7 +366,7 @@ app.delete('/api/payments/:id', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
-app.post('/api/payments/:id/mark-paid', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/payments/:id/mark-paid', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
     const id = Number(req.params['id']);
     if (!Number.isInteger(id) || id <= 0) {
@@ -280,9 +378,8 @@ app.post('/api/payments/:id/mark-paid', requireAuth, async (req: AuthRequest, re
       lateFee: z.number().nonnegative().optional(),
     });
     const parsed = schema.safeParse(req.body ?? {});
-    const user = await resolveUser(req);
     const result = await markPaymentPaid(
-      user.id,
+      req.household!.id,
       id,
       parsed.success ? parsed.data.paidDate : undefined,
       parsed.success ? parsed.data.lateFee ?? 0 : 0,
@@ -297,10 +394,11 @@ app.post('/api/payments/:id/mark-paid', requireAuth, async (req: AuthRequest, re
   }
 });
 
-app.post('/api/payments/parse', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/payments/parse', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
-    const user = await resolveUser(req);
-    const limit = await checkAndIncrementRateLimit(user.id, 'parse_bill', 40);
+    const hh = req.household!;
+    const ip = req.clientIp || getClientIp(req);
+    const limit = await checkAiRateLimit(hh.id, ip, 'parse_bill', 40, 80);
     if (!limit.allowed) {
       res.status(429).json({ error: 'Hourly AI parsing limit reached. Please try again shortly.' });
       return;
@@ -318,15 +416,15 @@ app.post('/api/payments/parse', requireAuth, async (req: AuthRequest, res) => {
 });
 
 // Module B: Kitchen & Groceries
-app.get('/api/kitchen', requireAuth, async (req: AuthRequest, res) => {
+app.get('/api/kitchen', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
-    const user = await resolveUser(req);
+    const householdId = req.household!.id;
     const storage = typeof req.query['storage'] === 'string' ? req.query['storage'] : undefined;
     const category = typeof req.query['category'] === 'string' ? req.query['category'] : undefined;
     const [items, shoppingList, priceLog] = await Promise.all([
-      listInventory(user.id, { storage, category }),
-      listShoppingListWithWarnings(user.id),
-      getPriceLogSummary(user.id),
+      listInventory(householdId, { storage, category }),
+      listShoppingListWithWarnings(householdId),
+      getPriceLogSummary(householdId),
     ]);
     res.json({ items, shoppingList, priceLog });
   } catch (error) {
@@ -334,7 +432,7 @@ app.get('/api/kitchen', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
-app.post('/api/kitchen/items', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/kitchen/items', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
     const bodySchema = z.object({
       items: z.array(inventoryItemBodySchema).min(1).max(60),
@@ -353,15 +451,14 @@ app.post('/api/kitchen/items', requireAuth, async (req: AuthRequest, res) => {
       res.status(400).json({ error: 'Please check the item details before saving.' });
       return;
     }
-    const user = await resolveUser(req);
-    const items = await addInventoryItems(user.id, parsed.data.items, parsed.data.orderMeta);
+    const items = await addInventoryItems(req.household!.id, parsed.data.items, parsed.data.orderMeta);
     res.status(201).json({ items });
   } catch (error) {
     handleRouteError(res, error, 'Could not save kitchen items.');
   }
 });
 
-app.patch('/api/kitchen/items/:id', requireAuth, async (req: AuthRequest, res) => {
+app.patch('/api/kitchen/items/:id', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
     const id = Number(req.params['id']);
     if (!Number.isInteger(id) || id <= 0) {
@@ -373,8 +470,7 @@ app.patch('/api/kitchen/items/:id', requireAuth, async (req: AuthRequest, res) =
       res.status(400).json({ error: 'Invalid item updates.' });
       return;
     }
-    const user = await resolveUser(req);
-    const updated = await editInventoryItem(user.id, id, parsed.data);
+    const updated = await editInventoryItem(req.household!.id, id, parsed.data);
     if (!updated) {
       res.status(404).json({ error: 'Item not found.' });
       return;
@@ -385,7 +481,7 @@ app.patch('/api/kitchen/items/:id', requireAuth, async (req: AuthRequest, res) =
   }
 });
 
-app.post('/api/kitchen/items/:id/action', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/kitchen/items/:id/action', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
     const id = Number(req.params['id']);
     if (!Number.isInteger(id) || id <= 0) {
@@ -403,9 +499,8 @@ app.post('/api/kitchen/items/:id/action', requireAuth, async (req: AuthRequest, 
       res.status(400).json({ error: 'Invalid action.' });
       return;
     }
-    const user = await resolveUser(req);
     const updated = await updateInventoryItemAction(
-      user.id,
+      req.household!.id,
       id,
       parsed.data.action,
       parsed.data.qty,
@@ -421,10 +516,11 @@ app.post('/api/kitchen/items/:id/action', requireAuth, async (req: AuthRequest, 
   }
 });
 
-app.post('/api/kitchen/parse-order', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/kitchen/parse-order', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
-    const user = await resolveUser(req);
-    const limit = await checkAndIncrementRateLimit(user.id, 'parse_order', 40);
+    const hh = req.household!;
+    const ip = req.clientIp || getClientIp(req);
+    const limit = await checkAiRateLimit(hh.id, ip, 'parse_order', 40, 80);
     if (!limit.allowed) {
       res.status(429).json({ error: 'Hourly AI parsing limit reached. Please try again shortly.' });
       return;
@@ -441,10 +537,11 @@ app.post('/api/kitchen/parse-order', requireAuth, async (req: AuthRequest, res) 
   }
 });
 
-app.post('/api/kitchen/parse-receipt', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/kitchen/parse-receipt', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
-    const user = await resolveUser(req);
-    const limit = await checkAndIncrementRateLimit(user.id, 'parse_receipt', 25);
+    const hh = req.household!;
+    const ip = req.clientIp || getClientIp(req);
+    const limit = await checkAiRateLimit(hh.id, ip, 'parse_receipt', 25, 50);
     if (!limit.allowed) {
       res.status(429).json({ error: 'Hourly receipt scan limit reached. Please try again shortly.' });
       return;
@@ -467,10 +564,11 @@ app.post('/api/kitchen/parse-receipt', requireAuth, async (req: AuthRequest, res
   }
 });
 
-app.post('/api/kitchen/estimate-expiry', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/kitchen/estimate-expiry', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
-    const user = await resolveUser(req);
-    const limit = await checkAndIncrementRateLimit(user.id, 'estimate_expiry', 60);
+    const hh = req.household!;
+    const ip = req.clientIp || getClientIp(req);
+    const limit = await checkAiRateLimit(hh.id, ip, 'estimate_expiry', 60, 120);
     if (!limit.allowed) {
       res.status(429).json({ error: 'Hourly estimate limit reached.' });
       return;
@@ -493,30 +591,30 @@ app.post('/api/kitchen/estimate-expiry', requireAuth, async (req: AuthRequest, r
   }
 });
 
-app.post('/api/kitchen/meals', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/kitchen/meals', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
-    const user = await resolveUser(req);
-    const limit = await checkAndIncrementRateLimit(user.id, 'meals', 30);
+    const hh = req.household!;
+    const ip = req.clientIp || getClientIp(req);
+    const limit = await checkAiRateLimit(hh.id, ip, 'meals', 30, 60);
     if (!limit.allowed) {
       res.status(429).json({ error: 'Hourly meal suggestion limit reached.' });
       return;
     }
-    const result = await suggestMealsForUser(user.id, true);
+    const result = await suggestMealsForUser(hh.id, true);
     res.json(result);
   } catch (error) {
     handleGeminiError(res, error, 'Could not generate meal ideas right now.');
   }
 });
 
-app.get('/api/kitchen/check-home', requireAuth, async (req: AuthRequest, res) => {
+app.get('/api/kitchen/check-home', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
     const name = typeof req.query['name'] === 'string' ? req.query['name'].trim() : '';
     if (!name) {
       res.json({ matches: [] });
       return;
     }
-    const user = await resolveUser(req);
-    const matches = await checkItemAtHome(user.id, name);
+    const matches = await checkItemAtHome(req.household!.id, name);
     res.json({ matches });
   } catch (error) {
     handleRouteError(res, error, 'Could not check kitchen stock.');
@@ -524,7 +622,7 @@ app.get('/api/kitchen/check-home', requireAuth, async (req: AuthRequest, res) =>
 });
 
 // Shopping List
-app.post('/api/shopping-list', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/shopping-list', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
     const parsed = z
       .object({
@@ -540,48 +638,44 @@ app.post('/api/shopping-list', requireAuth, async (req: AuthRequest, res) => {
       res.status(400).json({ error: 'Enter a valid item name.' });
       return;
     }
-    const user = await resolveUser(req);
-    const result = await addShoppingListItem(user.id, parsed.data);
+    const result = await addShoppingListItem(req.household!.id, parsed.data);
     res.status(201).json(result);
   } catch (error) {
     handleRouteError(res, error, 'Could not add shopping item.');
   }
 });
 
-app.post('/api/shopping-list/build', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/shopping-list/build', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
-    const user = await resolveUser(req);
-    const result = await buildShoppingListFromStaples(user.id);
+    const result = await buildShoppingListFromStaples(req.household!.id);
     res.json(result);
   } catch (error) {
     handleRouteError(res, error, 'Could not build shopping list.');
   }
 });
 
-app.patch('/api/shopping-list/:id', requireAuth, async (req: AuthRequest, res) => {
+app.patch('/api/shopping-list/:id', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
     const id = Number(req.params['id']);
     if (!Number.isInteger(id) || id <= 0) {
       res.status(400).json({ error: 'Invalid item ID.' });
       return;
     }
-    const user = await resolveUser(req);
-    const result = await toggleOrDeleteShoppingItem(user.id, id, 'toggle', Boolean(req.body?.isChecked));
+    const result = await toggleOrDeleteShoppingItem(req.household!.id, id, 'toggle', Boolean(req.body?.isChecked));
     res.json(result);
   } catch (error) {
     handleRouteError(res, error, 'Could not update shopping item.');
   }
 });
 
-app.delete('/api/shopping-list/:id', requireAuth, async (req: AuthRequest, res) => {
+app.delete('/api/shopping-list/:id', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
     const id = Number(req.params['id']);
     if (!Number.isInteger(id) || id <= 0) {
       res.status(400).json({ error: 'Invalid item ID.' });
       return;
     }
-    const user = await resolveUser(req);
-    await toggleOrDeleteShoppingItem(user.id, id, 'delete');
+    await toggleOrDeleteShoppingItem(req.household!.id, id, 'delete');
     res.json({ deleted: true });
   } catch (error) {
     handleRouteError(res, error, 'Could not remove shopping item.');
@@ -589,22 +683,20 @@ app.delete('/api/shopping-list/:id', requireAuth, async (req: AuthRequest, res) 
 });
 
 // Monthly report & spend summary
-app.get('/api/reports/monthly', requireAuth, async (req: AuthRequest, res) => {
+app.get('/api/reports/monthly', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
-    const user = await resolveUser(req);
     const month = typeof req.query['month'] === 'string' ? req.query['month'] : undefined;
-    const report = await getMonthlyReport(user.id, month);
+    const report = await getMonthlyReport(req.household!.id, month);
     res.json({ report });
   } catch (error) {
     handleRouteError(res, error, 'Could not load monthly report.');
   }
 });
 
-app.get('/api/spend-summary', requireAuth, async (req: AuthRequest, res) => {
+app.get('/api/spend-summary', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
-    const user = await resolveUser(req);
     const month = typeof req.query['month'] === 'string' ? req.query['month'] : undefined;
-    const summary = await getSpendSummary(user.id, month);
+    const summary = await getSpendSummary(req.household!.id, month);
     res.json({ summary });
   } catch (error) {
     handleRouteError(res, error, 'Could not load spend summary.');
@@ -612,30 +704,29 @@ app.get('/api/spend-summary', requireAuth, async (req: AuthRequest, res) => {
 });
 
 // Agent Chat
-app.get('/api/chat', requireAuth, async (req: AuthRequest, res) => {
+app.get('/api/chat', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
-    const user = await resolveUser(req);
-    const messages = await listChatHistory(user.id);
+    const messages = await listChatHistory(req.household!.id);
     res.json({ messages });
   } catch (error) {
     handleRouteError(res, error, 'Could not load chat history.');
   }
 });
 
-app.delete('/api/chat', requireAuth, async (req: AuthRequest, res) => {
+app.delete('/api/chat', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
-    const user = await resolveUser(req);
-    await clearChatHistory(user.id);
+    await clearChatHistory(req.household!.id);
     res.json({ cleared: true });
   } catch (error) {
     handleRouteError(res, error, 'Could not clear chat history.');
   }
 });
 
-app.post('/api/chat', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/chat', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
-    const user = await resolveUser(req);
-    const limit = await checkAndIncrementRateLimit(user.id, 'chat', 60);
+    const hh = req.household!;
+    const ip = req.clientIp || getClientIp(req);
+    const limit = await checkAiRateLimit(hh.id, ip, 'chat', 60, 120);
     if (!limit.allowed) {
       res.status(429).json({ error: 'You have reached the hourly chat limit. Please try again soon.' });
       return;
@@ -645,15 +736,15 @@ app.post('/api/chat', requireAuth, async (req: AuthRequest, res) => {
       res.status(400).json({ error: 'Enter a message for Home Saver Agent.' });
       return;
     }
-    const history = await listChatHistory(user.id);
-    await saveChatMessage(user.id, 'user', parsed.data.message);
+    const history = await listChatHistory(hh.id);
+    await saveChatMessage(hh.id, 'user', parsed.data.message);
     const agentOut = await runHomeSaverAgent(
-      user.id,
+      hh.id,
       parsed.data.message,
       history.map((m) => ({ role: m.role, content: m.content })),
     );
     const savedAssistant = await saveChatMessage(
-      user.id,
+      hh.id,
       'assistant',
       agentOut.reply,
       agentOut.proposals,
@@ -675,7 +766,7 @@ app.post('/api/chat', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
-app.post('/api/chat/:messageId/proposals/:proposalId/saved', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/chat/:messageId/proposals/:proposalId/saved', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
     const messageId = Number(req.params['messageId']);
     const proposalId = String(req.params['proposalId']);
@@ -683,28 +774,33 @@ app.post('/api/chat/:messageId/proposals/:proposalId/saved', requireAuth, async 
       res.status(400).json({ error: 'Invalid proposal reference.' });
       return;
     }
-    const user = await resolveUser(req);
-    await markChatProposalSaved(user.id, messageId, proposalId);
+    await markChatProposalSaved(req.household!.id, messageId, proposalId);
     res.json({ ok: true });
   } catch (error) {
     handleRouteError(res, error, 'Could not update proposal state.');
   }
 });
 
-// Preview the daily digest email for the logged-in user (no duplicate suppression triggered)
-app.post('/api/digest/preview', requireAuth, async (req: AuthRequest, res) => {
+// Preview the daily digest email for the current household (no duplicate suppression triggered)
+app.post('/api/digest/preview', requireHousehold, async (req: HouseholdRequest, res) => {
   try {
-    const user = await resolveUser(req);
+    const householdId = req.household!.id;
     const today = getTodayIST();
-    const digest = await buildDailyDigestForUser(user.id, today);
-    const settings = await getUserSettings(user.id, user.email);
+    const [digest, settings] = await Promise.all([
+      buildDailyDigestForHousehold(householdId, today),
+      getHouseholdSettingsFull(householdId),
+    ]);
     if (!digest) {
       res.json({ empty: true, message: 'Nothing urgent to report today — daily email would be skipped.' });
       return;
     }
     if (req.body?.sendTest === true) {
+      if (!settings.reminderEmail.trim()) {
+        res.status(400).json({ error: 'Add a reminder email address and save settings first.' });
+        return;
+      }
       const result = await sendEmail({
-        to: settings.reminderEmail || user.email,
+        to: settings.reminderEmail.trim(),
         subject: `[Preview] ${digest.subject}`,
         html: digest.html,
         text: digest.text,
@@ -730,56 +826,66 @@ app.post('/api/cron/daily', async (req, res) => {
   try {
     const today = getTodayIST();
     const isFirstOfMonth = today.endsWith('-01');
-    const allUsers = await getAllUsersForCron();
+    const batchSize = 50;
+    let offset = 0;
+    let householdsProcessed = 0;
     let digestsSent = 0;
     let reportsSent = 0;
 
-    for (const user of allUsers) {
-      const settings = await getUserSettings(user.id, user.email);
-      const targetEmail = settings.reminderEmail || user.email;
-      if (!targetEmail) continue;
+    while (true) {
+      const batch = await getHouseholdsForCronBatch(offset, batchSize);
+      if (batch.length === 0) break;
 
-      if (settings.reminderEmailEnabled) {
-        const digest = await buildDailyDigestForUser(user.id, today);
-        if (digest) {
-          const claimed = await claimNotificationSlot(user.id, 'digest', 'daily', today, 'daily_digest');
+      for (const hh of batch) {
+        householdsProcessed += 1;
+        const targetEmail = hh.reminderEmail?.trim();
+        if (!targetEmail) continue;
+
+        if (hh.remindersOn) {
+          const digest = await buildDailyDigestForHousehold(hh.id, today);
+          if (digest) {
+            const claimed = await claimNotificationSlot(hh.id, 'digest', 'daily', today, 'daily_digest');
+            if (claimed) {
+              await sendEmail({ to: targetEmail, ...digest });
+              digestsSent += 1;
+            }
+          }
+        }
+
+        if (isFirstOfMonth && hh.monthlyReportOn) {
+          const monthKey = today.slice(0, 7);
+          const claimed = await claimNotificationSlot(hh.id, 'report', monthKey, today, 'monthly_report');
           if (claimed) {
-            await sendEmail({ to: targetEmail, ...digest });
-            digestsSent += 1;
+            const report = await getMonthlyReport(hh.id, monthKey);
+            const text = [
+              `Home Saver Agent — Monthly Report (${monthKey})`,
+              `Bills paid on time: ${report.billsPaidOnTime} / ${report.totalBillsPaidCount}`,
+              `Total spend: ${formatINR(report.totalSpend)}`,
+              `  - Bills: ${formatINR(report.breakdown.bills)}`,
+              `  - Subscriptions: ${formatINR(report.breakdown.subscriptions)}`,
+              `  - Groceries: ${formatINR(report.breakdown.groceries)}`,
+              `Subscriptions to review: ${report.subscriptionsToCancel.length} (save up to ${formatINR(report.possibleYearlySavings)}/yr)`,
+              `Food wasted: ${formatINR(report.foodWastedTotal)}`,
+              `Grocery orders: ${report.groceryOrdersCount} (Delivery fees paid: ${formatINR(report.deliveryFeesPaid)})`,
+              '',
+              'This app gives reminders, not financial advice.',
+            ].join('\n');
+            await sendEmail({
+              to: targetEmail,
+              subject: `Home Saver Monthly Report · ${monthKey}`,
+              text,
+              html: `<pre style="font-family:monospace;white-space:pre-wrap;">${text.replace(/</g, '&lt;')}</pre>`,
+            });
+            reportsSent += 1;
           }
         }
       }
 
-      if (isFirstOfMonth && settings.monthlyReportEnabled) {
-        const monthKey = today.slice(0, 7);
-        const claimed = await claimNotificationSlot(user.id, 'report', monthKey, today, 'monthly_report');
-        if (claimed) {
-          const report = await getMonthlyReport(user.id, monthKey);
-          const text = [
-            `Home Saver Agent — Monthly Report (${monthKey})`,
-            `Bills paid on time: ${report.billsPaidOnTime} / ${report.totalBillsPaidCount}`,
-            `Total spend: ${formatINR(report.totalSpend)}`,
-            `  - Bills: ${formatINR(report.breakdown.bills)}`,
-            `  - Subscriptions: ${formatINR(report.breakdown.subscriptions)}`,
-            `  - Groceries: ${formatINR(report.breakdown.groceries)}`,
-            `Subscriptions to review: ${report.subscriptionsToCancel.length} (save up to ${formatINR(report.possibleYearlySavings)}/yr)`,
-            `Food wasted: ${formatINR(report.foodWastedTotal)}`,
-            `Grocery orders: ${report.groceryOrdersCount} (Delivery fees paid: ${formatINR(report.deliveryFeesPaid)})`,
-            '',
-            'This app gives reminders, not financial advice.',
-          ].join('\n');
-          await sendEmail({
-            to: targetEmail,
-            subject: `Home Saver Monthly Report · ${monthKey}`,
-            text,
-            html: `<pre style="font-family:monospace;white-space:pre-wrap;">${text.replace(/</g, '&lt;')}</pre>`,
-          });
-          reportsSent += 1;
-        }
-      }
+      if (batch.length < batchSize) break;
+      offset += batchSize;
     }
 
-    res.json({ ok: true, date: today, usersProcessed: allUsers.length, digestsSent, reportsSent });
+    res.json({ ok: true, date: today, householdsProcessed, digestsSent, reportsSent });
   } catch (error) {
     handleRouteError(res, error, 'Cron job failed.');
   }

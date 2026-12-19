@@ -26,7 +26,7 @@ import {
   findUnusedSubscriptions,
   getMonthlyReport,
   getSpendSummary,
-  getUserSettings,
+  getHouseholdSettingsFull,
   listInventory,
   listPayments,
   markPaymentPaid,
@@ -322,10 +322,10 @@ export async function estimateExpiryWithAI(itemName: string, storage: string, pu
   };
 }
 
-export async function suggestMealsForUser(userId: number, useExpiringFirst = true) {
+export async function suggestMealsForUser(householdId: string, useExpiringFirst = true) {
   const [inventory, settings] = await Promise.all([
-    listInventory(userId),
-    getUserSettings(userId),
+    listInventory(householdId),
+    getHouseholdSettingsFull(householdId),
   ]);
 
   const today = getTodayIST();
@@ -617,7 +617,7 @@ const AGENT_TOOLS = [
 const zId = z.object({ id: z.number().int().positive() });
 
 export async function runHomeSaverAgent(
-  userId: number,
+  householdId: string,
   userMessage: string,
   history: Array<{ role: 'user' | 'assistant'; content: string }>,
 ) {
@@ -655,7 +655,7 @@ Safety & accuracy rules:
         const st = typeof rawArgs['status'] === 'string'
           ? (rawArgs['status'] as 'overdue' | 'due_7' | 'due_30' | 'all')
           : 'all';
-        const rows = await listPayments(userId, { category: cat, status: st });
+        const rows = await listPayments(householdId, { category: cat, status: st });
         return {
           payments: rows.map((p) => ({
             id: p.id,
@@ -674,7 +674,7 @@ Safety & accuracy rules:
       }
       case 'get_upcoming_payments': {
         const days = typeof rawArgs['days'] === 'number' ? rawArgs['days'] : 7;
-        const all = await listPayments(userId, { status: 'all' });
+        const all = await listPayments(householdId, { status: 'all' });
         const upcoming = all.filter((p) => daysBetweenISO(today, p.nextDueDate) <= days);
         return {
           daysChecked: days,
@@ -719,7 +719,7 @@ Safety & accuracy rules:
         const parsed = zId.safeParse({ id: Number(rawArgs['id']) });
         if (!parsed.success) return { error: 'Invalid payment id.' };
         const res = await markPaymentPaid(
-          userId,
+          householdId,
           parsed.data.id,
           typeof rawArgs['paid_date'] === 'string' ? normalizeDateToISO(rawArgs['paid_date']) ?? undefined : undefined,
         );
@@ -727,13 +727,13 @@ Safety & accuracy rules:
       }
       case 'find_unused_subscriptions': {
         const minDays = typeof rawArgs['min_days_unused'] === 'number' ? rawArgs['min_days_unused'] : 30;
-        return await findUnusedSubscriptions(userId, minDays);
+        return await findUnusedSubscriptions(householdId, minDays);
       }
       case 'find_duplicate_subscriptions': {
-        return { groups: await findDuplicateSubscriptions(userId) };
+        return { groups: await findDuplicateSubscriptions(householdId) };
       }
       case 'list_inventory': {
-        const rows = await listInventory(userId, {
+        const rows = await listInventory(householdId, {
           storage: typeof rawArgs['storage'] === 'string' ? rawArgs['storage'] : undefined,
           category: typeof rawArgs['category'] === 'string' ? rawArgs['category'] : undefined,
           expiringWithinDays:
@@ -757,7 +757,7 @@ Safety & accuracy rules:
       }
       case 'check_item_at_home': {
         const itemName = typeof rawArgs['name'] === 'string' ? rawArgs['name'] : '';
-        const matches = await checkItemAtHome(userId, itemName);
+        const matches = await checkItemAtHome(householdId, itemName);
         return { found: matches.length > 0, matches };
       }
       case 'parse_order_text': {
@@ -805,7 +805,7 @@ Safety & accuracy rules:
           return { error: 'Invalid item id or action.' };
         }
         const res = await updateInventoryItemAction(
-          userId,
+          householdId,
           idNum,
           action,
           typeof rawArgs['qty'] === 'number' ? rawArgs['qty'] : undefined,
@@ -814,10 +814,10 @@ Safety & accuracy rules:
         return res ?? { error: 'Item not found.' };
       }
       case 'suggest_meals': {
-        return await suggestMealsForUser(userId, rawArgs['use_expiring_first'] !== false);
+        return await suggestMealsForUser(householdId, rawArgs['use_expiring_first'] !== false);
       }
       case 'build_shopping_list': {
-        const result = await buildShoppingListFromStaples(userId);
+        const result = await buildShoppingListFromStaples(householdId);
         return {
           newlyAddedFromStaples: result.added,
           totalItemsInList: result.list.length,
@@ -834,15 +834,15 @@ Safety & accuracy rules:
       }
       case 'get_spend_summary': {
         const period = typeof rawArgs['period'] === 'string' ? rawArgs['period'] : undefined;
-        return await getSpendSummary(userId, period);
+        return await getSpendSummary(householdId, period);
       }
       case 'check_delivery_membership_value': {
         const id = typeof rawArgs['membership_id'] === 'number' ? rawArgs['membership_id'] : undefined;
-        return { memberships: await checkDeliveryMembershipValue(userId, id) };
+        return { memberships: await checkDeliveryMembershipValue(householdId, id) };
       }
       case 'get_monthly_report': {
         const month = typeof rawArgs['month'] === 'string' ? rawArgs['month'] : undefined;
-        return await getMonthlyReport(userId, month);
+        return await getMonthlyReport(householdId, month);
       }
       default:
         return { error: `Unknown tool: ${name}` };

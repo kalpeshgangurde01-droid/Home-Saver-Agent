@@ -17,34 +17,33 @@ export interface StapleSetting {
   category: string;
 }
 
-export const users = pgTable('users', {
-  id: serial('id').primaryKey(),
-  uid: text('uid').notNull().unique(),
-  email: text('email').notNull(),
-  displayName: text('display_name'),
+export const households = pgTable('households', {
+  id: text('id').primaryKey(), // Random UUID stored in httpOnly cookie
+  name: text('name').notNull().default('My Household'),
+  householdCode: text('household_code').notNull().unique(), // e.g. HS-7K2P-9QXA
+  reminderEmail: text('reminder_email'),
+  remindersOn: boolean('reminders_on').notNull().default(false),
+  monthlyReportOn: boolean('monthly_report_on').notNull().default(false),
   createdAt: timestamp('created_at').defaultNow().notNull(),
+  lastSeenAt: timestamp('last_seen_at').defaultNow().notNull(),
 });
 
 export const householdSettings = pgTable('household_settings', {
   id: serial('id').primaryKey(),
-  userId: integer('user_id')
-    .references(() => users.id, { onDelete: 'cascade' })
+  householdId: text('household_id')
+    .references(() => households.id, { onDelete: 'cascade' })
     .notNull()
     .unique(),
   diet: text('diet').notNull().default('veg'), // veg | non-veg | egg
   allergies: jsonb('allergies').$type<string[]>().notNull().default([]),
   staples: jsonb('staples').$type<StapleSetting[]>().notNull().default([]),
-  reminderEmailEnabled: boolean('reminder_email_enabled').notNull().default(true),
-  reminderEmail: text('reminder_email'),
-  reminderTimeIst: text('reminder_time_ist').notNull().default('09:00'),
-  monthlyReportEnabled: boolean('monthly_report_enabled').notNull().default(true),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
 export const payments = pgTable('payments', {
   id: serial('id').primaryKey(),
-  userId: integer('user_id')
-    .references(() => users.id, { onDelete: 'cascade' })
+  householdId: text('household_id')
+    .references(() => households.id, { onDelete: 'cascade' })
     .notNull(),
   name: text('name').notNull(),
   category: text('category').notNull(),
@@ -62,8 +61,8 @@ export const payments = pgTable('payments', {
 
 export const paymentHistory = pgTable('payment_history', {
   id: serial('id').primaryKey(),
-  userId: integer('user_id')
-    .references(() => users.id, { onDelete: 'cascade' })
+  householdId: text('household_id')
+    .references(() => households.id, { onDelete: 'cascade' })
     .notNull(),
   paymentId: integer('payment_id')
     .references(() => payments.id, { onDelete: 'cascade' })
@@ -77,8 +76,8 @@ export const paymentHistory = pgTable('payment_history', {
 
 export const inventoryItems = pgTable('inventory_items', {
   id: serial('id').primaryKey(),
-  userId: integer('user_id')
-    .references(() => users.id, { onDelete: 'cascade' })
+  householdId: text('household_id')
+    .references(() => households.id, { onDelete: 'cascade' })
     .notNull(),
   name: text('name').notNull(),
   normalizedName: text('normalized_name').notNull(),
@@ -97,8 +96,8 @@ export const inventoryItems = pgTable('inventory_items', {
 
 export const itemEvents = pgTable('item_events', {
   id: serial('id').primaryKey(),
-  userId: integer('user_id')
-    .references(() => users.id, { onDelete: 'cascade' })
+  householdId: text('household_id')
+    .references(() => households.id, { onDelete: 'cascade' })
     .notNull(),
   itemId: integer('item_id')
     .references(() => inventoryItems.id, { onDelete: 'cascade' })
@@ -113,8 +112,8 @@ export const itemEvents = pgTable('item_events', {
 
 export const shoppingListItems = pgTable('shopping_list_items', {
   id: serial('id').primaryKey(),
-  userId: integer('user_id')
-    .references(() => users.id, { onDelete: 'cascade' })
+  householdId: text('household_id')
+    .references(() => households.id, { onDelete: 'cascade' })
     .notNull(),
   name: text('name').notNull(),
   normalizedName: text('normalized_name').notNull(),
@@ -129,8 +128,8 @@ export const shoppingListItems = pgTable('shopping_list_items', {
 
 export const priceHistory = pgTable('price_history', {
   id: serial('id').primaryKey(),
-  userId: integer('user_id')
-    .references(() => users.id, { onDelete: 'cascade' })
+  householdId: text('household_id')
+    .references(() => households.id, { onDelete: 'cascade' })
     .notNull(),
   itemName: text('item_name').notNull(),
   normalizedName: text('normalized_name').notNull(),
@@ -144,8 +143,8 @@ export const priceHistory = pgTable('price_history', {
 
 export const groceryOrders = pgTable('grocery_orders', {
   id: serial('id').primaryKey(),
-  userId: integer('user_id')
-    .references(() => users.id, { onDelete: 'cascade' })
+  householdId: text('household_id')
+    .references(() => households.id, { onDelete: 'cascade' })
     .notNull(),
   platform: text('platform').notNull(),
   orderDate: text('order_date').notNull(), // YYYY-MM-DD
@@ -160,8 +159,8 @@ export const notificationsSent = pgTable(
   'notifications_sent',
   {
     id: serial('id').primaryKey(),
-    userId: integer('user_id')
-      .references(() => users.id, { onDelete: 'cascade' })
+    householdId: text('household_id')
+      .references(() => households.id, { onDelete: 'cascade' })
       .notNull(),
     refType: text('ref_type').notNull(),
     refId: text('ref_id').notNull(),
@@ -171,7 +170,7 @@ export const notificationsSent = pgTable(
   },
   (table) => [
     uniqueIndex('notifications_unique_idx').on(
-      table.userId,
+      table.householdId,
       table.refType,
       table.refId,
       table.date,
@@ -180,27 +179,26 @@ export const notificationsSent = pgTable(
   ],
 );
 
-export const aiRateLimits = pgTable(
-  'ai_rate_limits',
+export const rateLimits = pgTable(
+  'rate_limits',
   {
     id: serial('id').primaryKey(),
-    userId: integer('user_id')
-      .references(() => users.id, { onDelete: 'cascade' })
-      .notNull(),
+    scope: text('scope').notNull(), // household | ip
+    scopeKey: text('scope_key').notNull(),
     route: text('route').notNull(),
     windowKey: text('window_key').notNull(), // YYYY-MM-DDTHH
     count: integer('count').notNull().default(0),
     updatedAt: timestamp('updated_at').defaultNow().notNull(),
   },
   (table) => [
-    uniqueIndex('ai_rate_limits_unique_idx').on(table.userId, table.route, table.windowKey),
+    uniqueIndex('rate_limits_unique_idx').on(table.scope, table.scopeKey, table.route, table.windowKey),
   ],
 );
 
 export const chatMessages = pgTable('chat_messages', {
   id: serial('id').primaryKey(),
-  userId: integer('user_id')
-    .references(() => users.id, { onDelete: 'cascade' })
+  householdId: text('household_id')
+    .references(() => households.id, { onDelete: 'cascade' })
     .notNull(),
   role: text('role').notNull(), // user | assistant
   content: text('content').notNull(),

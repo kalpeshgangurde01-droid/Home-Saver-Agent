@@ -65,13 +65,14 @@ export interface StapleItem {
 }
 
 export interface HouseholdSettingsDTO {
+  name: string;
+  householdCode: string;
   diet: 'veg' | 'egg' | 'non-veg';
   allergies: string[];
   staples: StapleItem[];
-  reminderEmailEnabled: boolean;
   reminderEmail: string;
-  reminderTimeIst: string;
-  monthlyReportEnabled: boolean;
+  remindersOn: boolean;
+  monthlyReportOn: boolean;
 }
 
 export interface PaymentDTO {

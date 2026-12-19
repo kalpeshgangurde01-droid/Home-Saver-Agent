@@ -32,6 +32,7 @@ export default function App() {
   const [shoppingList, setShoppingList] = useState<ShoppingListItemDTO[]>([]);
   const [priceLog, setPriceLog] = useState<PriceLogEntry[]>([]);
   const [loadingData, setLoadingData] = useState(false);
+  const [loadingSample, setLoadingSample] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [toast, setToast] = useState<{ msg: string; tone: 'success' | 'error' } | null>(null);
@@ -47,14 +48,26 @@ export default function App() {
     setLoadingData(true);
     setErrorBanner(null);
     try {
-      const [homeRes, billsRes, kitchenRes] = await Promise.all([
-        authFetch('/api/home'),
+      const homeRes = await authFetch('/api/home');
+      if (!homeRes.ok) {
+        let detail = '';
+        try {
+          const errJson = await homeRes.json();
+          if (typeof errJson?.error === 'string') detail = errJson.error;
+        } catch {
+          // Non-JSON response
+        }
+        throw new Error(
+          detail || `Could not load household data (/api/home returned HTTP ${homeRes.status}).`,
+        );
+      }
+
+      const [billsRes, kitchenRes] = await Promise.all([
         authFetch('/api/payments'),
         authFetch('/api/kitchen'),
       ]);
 
       const failed = [
-        { name: '/api/home', res: homeRes },
         { name: '/api/payments', res: billsRes },
         { name: '/api/kitchen', res: kitchenRes },
       ].find((entry) => !entry.res.ok);
@@ -65,11 +78,11 @@ export default function App() {
           const errJson = await failed.res.json();
           if (typeof errJson?.error === 'string') detail = errJson.error;
         } catch {
-          // Non-JSON response (e.g. missing serverless API route returning 404 HTML)
+          // Non-JSON response
         }
         throw new Error(
           detail ||
-            `Could not load household data (${failed.name} returned HTTP ${failed.res.status}). Check that your API route and PostgreSQL environment variables are configured.`,
+            `Could not load household data (${failed.name} returned HTTP ${failed.res.status}).`,
         );
       }
 
@@ -110,6 +123,25 @@ export default function App() {
       notify(err instanceof Error ? err.message : 'Failed to mark paid.', 'error');
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleLoadSample = async () => {
+    setLoadingSample(true);
+    try {
+      const res = await authFetch('/api/household/load-sample', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not load sample data.');
+      await refreshAll();
+      if (data.alreadyLoaded) {
+        notify('Sample data can only be loaded into an empty household.');
+      } else {
+        notify(`Loaded ${data.paymentsAdded} payments and ${data.itemsAdded} kitchen items.`);
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not load sample data.', 'error');
+    } finally {
+      setLoadingSample(false);
     }
   };
 
@@ -191,6 +223,8 @@ export default function App() {
             data={homeData}
             onMarkPaid={handleMarkPaid}
             onNavigate={handleNavigate}
+            onLoadSample={handleLoadSample}
+            loadingSample={loadingSample}
             busyId={busyId}
           />
         ) : activeTab === 'bills' ? (
@@ -215,7 +249,7 @@ export default function App() {
         ) : activeTab === 'agent' ? (
           <AgentView onDataChanged={refreshAll} onNotify={notify} />
         ) : activeTab === 'settings' ? (
-          <SettingsView onNotify={notify} />
+          <SettingsView onNotify={notify} onHouseholdChanged={refreshAll} />
         ) : null}
 
         <footer className="mt-10 pt-4 border-t border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-500">

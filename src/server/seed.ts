@@ -21,40 +21,42 @@ export const DEFAULT_STAPLES = [
   { name: 'Curd', minQty: 400, unit: 'g', category: 'Dairy' },
 ];
 
-export async function ensureUserSettingsAndSeed(userId: number, email: string): Promise<boolean> {
-  const existingSettings = await db
-    .select()
-    .from(householdSettings)
-    .where(eq(householdSettings.userId, userId))
+export async function loadSampleDataForHousehold(householdId: string): Promise<{
+  alreadyLoaded: boolean;
+  paymentsAdded: number;
+  itemsAdded: number;
+}> {
+  const existingPayments = await db
+    .select({ id: payments.id })
+    .from(payments)
+    .where(eq(payments.householdId, householdId))
     .limit(1);
 
-  if (existingSettings.length > 0) {
-    return false;
+  const existingItems = await db
+    .select({ id: inventoryItems.id })
+    .from(inventoryItems)
+    .where(eq(inventoryItems.householdId, householdId))
+    .limit(1);
+
+  if (existingPayments.length > 0 || existingItems.length > 0) {
+    return { alreadyLoaded: true, paymentsAdded: 0, itemsAdded: 0 };
   }
 
   await db
     .insert(householdSettings)
     .values({
-      userId,
+      householdId,
       diet: 'veg',
       allergies: ['Peanuts'],
       staples: DEFAULT_STAPLES,
-      reminderEmailEnabled: true,
-      reminderEmail: email,
-      reminderTimeIst: '09:00',
-      monthlyReportEnabled: true,
     })
-    .onConflictDoNothing();
-
-  const existingPayments = await db
-    .select({ id: payments.id })
-    .from(payments)
-    .where(eq(payments.userId, userId))
-    .limit(1);
-
-  if (existingPayments.length > 0) {
-    return false;
-  }
+    .onConflictDoUpdate({
+      target: householdSettings.householdId,
+      set: {
+        staples: DEFAULT_STAPLES,
+        updatedAt: new Date(),
+      },
+    });
 
   const today = getTodayIST();
   const monthStart = `${today.slice(0, 7)}-01`;
@@ -64,7 +66,7 @@ export async function ensureUserSettingsAndSeed(userId: number, email: string): 
     .insert(payments)
     .values([
       {
-        userId,
+        householdId,
         name: 'HDFC Regalia Credit Card',
         category: 'Credit card',
         amount: 12450,
@@ -77,7 +79,7 @@ export async function ensureUserSettingsAndSeed(userId: number, email: string): 
         notes: 'Check statement before paying',
       },
       {
-        userId,
+        householdId,
         name: 'BESCOM Electricity Bill',
         category: 'Electricity',
         amount: 2840,
@@ -90,7 +92,7 @@ export async function ensureUserSettingsAndSeed(userId: number, email: string): 
         notes: 'Monthly home power bill',
       },
       {
-        userId,
+        householdId,
         name: 'Airtel Xstream Fiber',
         category: 'Broadband',
         amount: 1179,
@@ -103,7 +105,7 @@ export async function ensureUserSettingsAndSeed(userId: number, email: string): 
         notes: '100 Mbps home broadband',
       },
       {
-        userId,
+        householdId,
         name: 'Jio Postpaid Family',
         category: 'Mobile',
         amount: 707,
@@ -116,7 +118,7 @@ export async function ensureUserSettingsAndSeed(userId: number, email: string): 
         notes: '2 SIMs included',
       },
       {
-        userId,
+        householdId,
         name: 'Washing Machine EMI',
         category: 'EMI',
         amount: 4200,
@@ -129,7 +131,7 @@ export async function ensureUserSettingsAndSeed(userId: number, email: string): 
         notes: '4 months remaining',
       },
       {
-        userId,
+        householdId,
         name: 'Cult.fit Gym Membership',
         category: 'Gym',
         amount: 1499,
@@ -142,7 +144,7 @@ export async function ensureUserSettingsAndSeed(userId: number, email: string): 
         notes: 'Unused since last month',
       },
       {
-        userId,
+        householdId,
         name: 'Netflix Standard',
         category: 'OTT',
         amount: 649,
@@ -155,7 +157,7 @@ export async function ensureUserSettingsAndSeed(userId: number, email: string): 
         notes: 'Family living room TV',
       },
       {
-        userId,
+        householdId,
         name: 'Spotify Premium',
         category: 'OTT',
         amount: 119,
@@ -168,7 +170,7 @@ export async function ensureUserSettingsAndSeed(userId: number, email: string): 
         notes: 'Music app used daily',
       },
       {
-        userId,
+        householdId,
         name: 'Apple Music',
         category: 'OTT',
         amount: 99,
@@ -181,7 +183,7 @@ export async function ensureUserSettingsAndSeed(userId: number, email: string): 
         notes: 'Duplicate music subscription',
       },
       {
-        userId,
+        householdId,
         name: 'Google One 200 GB',
         category: 'Cloud storage',
         amount: 130,
@@ -194,7 +196,7 @@ export async function ensureUserSettingsAndSeed(userId: number, email: string): 
         notes: 'Phone photo backup',
       },
       {
-        userId,
+        householdId,
         name: 'iCloud+ 50 GB',
         category: 'Cloud storage',
         amount: 75,
@@ -207,7 +209,7 @@ export async function ensureUserSettingsAndSeed(userId: number, email: string): 
         notes: 'Duplicate cloud backup',
       },
       {
-        userId,
+        householdId,
         name: 'Zepto Pass',
         category: 'Delivery membership',
         amount: 99,
@@ -222,10 +224,9 @@ export async function ensureUserSettingsAndSeed(userId: number, email: string): 
     ])
     .returning();
 
-  // Payment history for this month so spend summary reflects real bills paid
   await db.insert(paymentHistory).values([
     {
-      userId,
+      householdId,
       paymentId: seededPayments[1].id,
       paidDate: monthStart,
       amount: 2610,
@@ -233,7 +234,7 @@ export async function ensureUserSettingsAndSeed(userId: number, email: string): 
       lateFee: 0,
     },
     {
-      userId,
+      householdId,
       paymentId: seededPayments[2].id,
       paidDate: addDaysISO(monthStart, 1),
       amount: 1179,
@@ -241,7 +242,7 @@ export async function ensureUserSettingsAndSeed(userId: number, email: string): 
       lateFee: 0,
     },
     {
-      userId,
+      householdId,
       paymentId: seededPayments[6].id,
       paidDate: addDaysISO(monthStart, 2),
       amount: 649,
@@ -249,7 +250,7 @@ export async function ensureUserSettingsAndSeed(userId: number, email: string): 
       lateFee: 0,
     },
     {
-      userId,
+      householdId,
       paymentId: seededPayments[11].id,
       paidDate: addDaysISO(monthStart, 2),
       amount: 99,
@@ -286,7 +287,7 @@ export async function ensureUserSettingsAndSeed(userId: number, email: string): 
     .insert(inventoryItems)
     .values(
       kitchenData.map((item) => ({
-        userId,
+        householdId,
         name: item.name,
         normalizedName: normalizeItemName(item.name),
         category: item.category,
@@ -303,10 +304,9 @@ export async function ensureUserSettingsAndSeed(userId: number, email: string): 
     )
     .returning();
 
-  // Record realistic wasted & added events this month
   await db.insert(itemEvents).values([
     {
-      userId,
+      householdId,
       itemId: insertedItems[6].id,
       type: 'wasted',
       qty: 150,
@@ -315,7 +315,7 @@ export async function ensureUserSettingsAndSeed(userId: number, email: string): 
       valueEstimate: 28,
     },
     {
-      userId,
+      householdId,
       itemId: insertedItems[4].id,
       type: 'wasted',
       qty: 200,
@@ -324,7 +324,7 @@ export async function ensureUserSettingsAndSeed(userId: number, email: string): 
       valueEstimate: 42,
     },
     {
-      userId,
+      householdId,
       itemId: insertedItems[0].id,
       type: 'added',
       qty: 1,
@@ -334,88 +334,34 @@ export async function ensureUserSettingsAndSeed(userId: number, email: string): 
     },
   ]);
 
-  // Grocery orders history (shows Zepto Pass saving delivery fees!)
   await db.insert(groceryOrders).values([
-    {
-      userId,
-      platform: 'Zepto',
-      orderDate: addDaysISO(today, -2),
-      total: 312,
-      deliveryFee: 0,
-      feeSaved: 35,
-      itemCount: 5,
-    },
-    {
-      userId,
-      platform: 'Zepto',
-      orderDate: addDaysISO(today, -6),
-      total: 428,
-      deliveryFee: 0,
-      feeSaved: 35,
-      itemCount: 6,
-    },
-    {
-      userId,
-      platform: 'Zepto',
-      orderDate: addDaysISO(today, -11),
-      total: 265,
-      deliveryFee: 0,
-      feeSaved: 35,
-      itemCount: 4,
-    },
-    {
-      userId,
-      platform: 'Zepto',
-      orderDate: addDaysISO(today, -15),
-      total: 510,
-      deliveryFee: 0,
-      feeSaved: 35,
-      itemCount: 7,
-    },
-    {
-      userId,
-      platform: 'Blinkit',
-      orderDate: addDaysISO(today, -4),
-      total: 456,
-      deliveryFee: 25,
-      feeSaved: 0,
-      itemCount: 5,
-    },
-    {
-      userId,
-      platform: 'BigBasket',
-      orderDate: addDaysISO(today, -12),
-      total: 1290,
-      deliveryFee: 0,
-      feeSaved: 0,
-      itemCount: 8,
-    },
-    {
-      userId,
-      platform: 'Instamart',
-      orderDate: addDaysISO(today, -9),
-      total: 340,
-      deliveryFee: 29,
-      feeSaved: 0,
-      itemCount: 3,
-    },
+    { householdId, platform: 'Zepto', orderDate: addDaysISO(today, -2), total: 312, deliveryFee: 0, feeSaved: 35, itemCount: 5 },
+    { householdId, platform: 'Zepto', orderDate: addDaysISO(today, -6), total: 428, deliveryFee: 0, feeSaved: 35, itemCount: 6 },
+    { householdId, platform: 'Zepto', orderDate: addDaysISO(today, -11), total: 265, deliveryFee: 0, feeSaved: 35, itemCount: 4 },
+    { householdId, platform: 'Zepto', orderDate: addDaysISO(today, -15), total: 510, deliveryFee: 0, feeSaved: 35, itemCount: 7 },
+    { householdId, platform: 'Blinkit', orderDate: addDaysISO(today, -4), total: 456, deliveryFee: 25, feeSaved: 0, itemCount: 5 },
+    { householdId, platform: 'BigBasket', orderDate: addDaysISO(today, -12), total: 1290, deliveryFee: 0, feeSaved: 0, itemCount: 8 },
+    { householdId, platform: 'Instamart', orderDate: addDaysISO(today, -9), total: 340, deliveryFee: 29, feeSaved: 0, itemCount: 3 },
   ]);
 
-  // Price history from past orders (last paid vs lowest paid across platforms)
   await db.insert(priceHistory).values([
-    { userId, itemName: 'Amul Taaza Milk', normalizedName: 'milk', platform: 'Zepto', price: 68, qty: 1, unit: 'L', date: addDaysISO(today, -3) },
-    { userId, itemName: 'Amul Taaza Milk', normalizedName: 'milk', platform: 'BigBasket', price: 64, qty: 1, unit: 'L', date: addDaysISO(today, -14) },
-    { userId, itemName: 'Amul Taaza Milk', normalizedName: 'milk', platform: 'Blinkit', price: 70, qty: 1, unit: 'L', date: addDaysISO(today, -20) },
-    { userId, itemName: 'Malai Paneer', normalizedName: 'paneer', platform: 'Blinkit', price: 92, qty: 200, unit: 'g', date: addDaysISO(today, -4) },
-    { userId, itemName: 'Malai Paneer', normalizedName: 'paneer', platform: 'Zepto', price: 88, qty: 200, unit: 'g', date: addDaysISO(today, -16) },
-    { userId, itemName: 'Aashirvaad Atta', normalizedName: 'atta', platform: 'BigBasket', price: 249, qty: 5, unit: 'kg', date: addDaysISO(today, -12) },
-    { userId, itemName: 'Aashirvaad Atta', normalizedName: 'atta', platform: 'Blinkit', price: 265, qty: 5, unit: 'kg', date: addDaysISO(today, -35) },
-    { userId, itemName: 'Toor Dal', normalizedName: 'toor dal', platform: 'Blinkit', price: 185, qty: 1, unit: 'kg', date: addDaysISO(today, -10) },
-    { userId, itemName: 'Toor Dal', normalizedName: 'toor dal', platform: 'BigBasket', price: 172, qty: 1, unit: 'kg', date: addDaysISO(today, -28) },
-    { userId, itemName: 'Fortune Sunflower Oil', normalizedName: 'sunflower oil', platform: 'Zepto', price: 152, qty: 1, unit: 'L', date: addDaysISO(today, -8) },
-    { userId, itemName: 'Tomatoes', normalizedName: 'tomatoes', platform: 'BigBasket', price: 32, qty: 500, unit: 'g', date: addDaysISO(today, -4) },
-    { userId, itemName: 'Tomatoes', normalizedName: 'tomatoes', platform: 'Zepto', price: 38, qty: 500, unit: 'g', date: addDaysISO(today, -11) },
+    { householdId, itemName: 'Amul Taaza Milk', normalizedName: 'milk', platform: 'Zepto', price: 68, qty: 1, unit: 'L', date: addDaysISO(today, -3) },
+    { householdId, itemName: 'Amul Taaza Milk', normalizedName: 'milk', platform: 'BigBasket', price: 64, qty: 1, unit: 'L', date: addDaysISO(today, -14) },
+    { householdId, itemName: 'Amul Taaza Milk', normalizedName: 'milk', platform: 'Blinkit', price: 70, qty: 1, unit: 'L', date: addDaysISO(today, -20) },
+    { householdId, itemName: 'Malai Paneer', normalizedName: 'paneer', platform: 'Blinkit', price: 92, qty: 200, unit: 'g', date: addDaysISO(today, -4) },
+    { householdId, itemName: 'Malai Paneer', normalizedName: 'paneer', platform: 'Zepto', price: 88, qty: 200, unit: 'g', date: addDaysISO(today, -16) },
+    { householdId, itemName: 'Aashirvaad Atta', normalizedName: 'atta', platform: 'BigBasket', price: 249, qty: 5, unit: 'kg', date: addDaysISO(today, -12) },
+    { householdId, itemName: 'Aashirvaad Atta', normalizedName: 'atta', platform: 'Blinkit', price: 265, qty: 5, unit: 'kg', date: addDaysISO(today, -35) },
+    { householdId, itemName: 'Toor Dal', normalizedName: 'toor dal', platform: 'Blinkit', price: 185, qty: 1, unit: 'kg', date: addDaysISO(today, -10) },
+    { householdId, itemName: 'Toor Dal', normalizedName: 'toor dal', platform: 'BigBasket', price: 172, qty: 1, unit: 'kg', date: addDaysISO(today, -28) },
+    { householdId, itemName: 'Fortune Sunflower Oil', normalizedName: 'sunflower oil', platform: 'Zepto', price: 152, qty: 1, unit: 'L', date: addDaysISO(today, -8) },
+    { householdId, itemName: 'Tomatoes', normalizedName: 'tomatoes', platform: 'BigBasket', price: 32, qty: 500, unit: 'g', date: addDaysISO(today, -4) },
+    { householdId, itemName: 'Tomatoes', normalizedName: 'tomatoes', platform: 'Zepto', price: 38, qty: 500, unit: 'g', date: addDaysISO(today, -11) },
   ]);
 
-  return true;
+  return {
+    alreadyLoaded: false,
+    paymentsAdded: seededPayments.length,
+    itemsAdded: insertedItems.length,
+  };
 }

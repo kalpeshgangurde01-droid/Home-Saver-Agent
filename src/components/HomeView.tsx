@@ -9,6 +9,11 @@ import {
 
 export interface HomeData {
   today: string;
+  isEmpty?: boolean;
+  household?: {
+    name: string;
+    householdCode: string;
+  };
   overdueBills: PaymentDTO[];
   dueIn7Days: PaymentDTO[];
   expiringIn3Days: InventoryItemDTO[];
@@ -44,15 +49,103 @@ interface Props {
   data: HomeData;
   onMarkPaid: (paymentId: number) => Promise<void>;
   onNavigate: (tab: 'home' | 'bills' | 'kitchen' | 'agent' | 'settings', subFilter?: string) => void;
+  onLoadSample: () => Promise<void>;
+  loadingSample: boolean;
   busyId: number | null;
 }
 
-export function HomeView({ data, onMarkPaid, onNavigate, busyId }: Props) {
+export function HomeView({ data, onMarkPaid, onNavigate, onLoadSample, loadingSample, busyId }: Props) {
   const { overdueBills, dueIn7Days, expiringIn3Days, monthlySpend, unusedSavingsYearly, unusedCount, memberships } =
     data;
 
   const overdueTotal = overdueBills.reduce((a, b) => a + b.amount, 0);
   const due7Total = dueIn7Days.reduce((a, b) => a + b.amount, 0);
+
+  if (data.isEmpty) {
+    return (
+      <div className="space-y-8">
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+          <div>
+            <p className="text-sm text-slate-500 mb-1">
+              {data.household?.name || 'My Household'} · {formatDateDDMMYYYY(data.today)}
+            </p>
+            <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900">
+              Welcome to Home Saver Agent
+            </h1>
+          </div>
+          <button
+            onClick={() => onNavigate('agent')}
+            className="min-h-[42px] px-4 py-2 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-sm font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+          >
+            Ask Home Saver Agent
+          </button>
+        </div>
+
+        <section className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 space-y-5">
+          <div className="max-w-2xl space-y-2">
+            <h2 className="text-lg font-semibold text-slate-900">
+              Your household tracker is ready — no sign-in needed
+            </h2>
+            <p className="text-sm text-slate-600 leading-relaxed">
+              Add your bills, subscriptions, and kitchen stock right away, or load realistic Indian sample data
+              (12 bills &amp; subscriptions, 20 kitchen items, orders, and price history) to explore every feature.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap gap-3 pt-1">
+            <button
+              onClick={onLoadSample}
+              disabled={loadingSample}
+              className="min-h-[44px] px-5 rounded-lg bg-teal-700 hover:bg-teal-800 disabled:opacity-50 text-white text-sm font-medium cursor-pointer transition-colors"
+            >
+              {loadingSample ? 'Loading sample data...' : 'Load sample data'}
+            </button>
+            <button
+              onClick={() => onNavigate('bills')}
+              className="min-h-[44px] px-4 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-sm font-medium cursor-pointer transition-colors"
+            >
+              Add a bill or SMS alert
+            </button>
+            <button
+              onClick={() => onNavigate('kitchen')}
+              className="min-h-[44px] px-4 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-sm font-medium cursor-pointer transition-colors"
+            >
+              Add kitchen items
+            </button>
+          </div>
+
+          {data.household?.householdCode && (
+            <p className="text-xs text-slate-500 pt-3 border-t border-slate-100">
+              Your data is linked to this browser. Save your household code{' '}
+              <span className="font-mono font-semibold text-slate-800">{data.household.householdCode}</span> in Settings
+              to open it on another device.
+            </p>
+          )}
+        </section>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-1.5">
+            <h3 className="text-sm font-semibold text-slate-900">Bills &amp; Subscriptions</h3>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Paste SMS or email alerts to pre-fill due dates, track auto-debits, and spot unused or duplicate plans.
+            </p>
+          </div>
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-1.5">
+            <h3 className="text-sm font-semibold text-slate-900">Kitchen &amp; Groceries</h3>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Paste Blinkit, Zepto, BigBasket, or Instamart orders, track expiry dates, and build one weekly list.
+            </p>
+          </div>
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-1.5">
+            <h3 className="text-sm font-semibold text-slate-900">One Household Agent</h3>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Ask what is due this week, what to cook tonight using expiring items, or whether a delivery pass pays off.
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-8">
@@ -60,7 +153,7 @@ export function HomeView({ data, onMarkPaid, onNavigate, busyId }: Props) {
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
           <p className="text-sm text-slate-500 mb-1">
-            Household overview · {formatDateDDMMYYYY(data.today)}
+            {data.household?.name || 'Household overview'} · {formatDateDDMMYYYY(data.today)}
           </p>
           <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900">
             What needs your attention today
