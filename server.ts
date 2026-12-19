@@ -2,7 +2,6 @@ import 'dotenv/config';
 import express, { type Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { createServer as createViteServer } from 'vite';
 import { z } from 'zod';
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import {
@@ -786,12 +785,17 @@ app.post('/api/cron/daily', async (req, res) => {
   }
 });
 
-// Vite dev middleware or static production files
+// Export Express app for Vercel serverless handler (/api/index.ts)
+export default app;
+
+// Vite dev middleware or static production files (local / Cloud Run server mode)
 const port = Number(process.env['PORT'] || 3000);
 const isProduction = process.env['NODE_ENV'] === 'production';
+const isVercel = Boolean(process.env['VERCEL']);
 
 async function start() {
   if (!isProduction) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -810,7 +814,9 @@ async function start() {
   });
 }
 
-start().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+if (!isVercel) {
+  start().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}

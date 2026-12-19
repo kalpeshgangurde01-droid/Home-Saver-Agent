@@ -53,8 +53,24 @@ export default function App() {
         authFetch('/api/kitchen'),
       ]);
 
-      if (!homeRes.ok || !billsRes.ok || !kitchenRes.ok) {
-        throw new Error('Could not load household data. Please retry.');
+      const failed = [
+        { name: '/api/home', res: homeRes },
+        { name: '/api/payments', res: billsRes },
+        { name: '/api/kitchen', res: kitchenRes },
+      ].find((entry) => !entry.res.ok);
+
+      if (failed) {
+        let detail = '';
+        try {
+          const errJson = await failed.res.json();
+          if (typeof errJson?.error === 'string') detail = errJson.error;
+        } catch {
+          // Non-JSON response (e.g. missing serverless API route returning 404 HTML)
+        }
+        throw new Error(
+          detail ||
+            `Could not load household data (${failed.name} returned HTTP ${failed.res.status}). Check that your API route and PostgreSQL environment variables are configured.`,
+        );
       }
 
       const [homeJson, billsJson, kitchenJson] = await Promise.all([
