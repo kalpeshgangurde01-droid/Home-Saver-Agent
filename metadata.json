@@ -1,0 +1,6 @@
+{
+  "name": "Home Saver Agent",
+  "description": "Manage Indian household bills, subscriptions, kitchen stock, expiry reminders, meal ideas, and weekly grocery lists in one place with an AI assistant.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
