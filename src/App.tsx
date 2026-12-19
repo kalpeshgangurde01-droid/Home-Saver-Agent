@@ -1,15 +1,12 @@
 import { useEffect, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   Home,
-  LogOut,
   MessageSquare,
   Receipt,
   Settings,
   Utensils,
 } from 'lucide-react';
-import { auth, authFetch, logOut } from './lib/firebase';
-import { SignInView } from './components/SignInView';
+import { authFetch } from './lib/firebase';
 import { HomeView, type HomeData } from './components/HomeView';
 import { BillsView, type DuplicateGroup, type MembershipCheck, type UnusedSub } from './components/BillsView';
 import { KitchenView, type PriceLogEntry } from './components/KitchenView';
@@ -20,8 +17,6 @@ import type { InventoryItemDTO, PaymentDTO, ShoppingListItemDTO } from './shared
 type TabKey = 'home' | 'bills' | 'kitchen' | 'agent' | 'settings';
 
 export default function App() {
-  const [user, setUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState(false);
   const [activeTab, setActiveTab] = useState<TabKey>('home');
   const [subFilter, setSubFilter] = useState<string | undefined>(undefined);
 
@@ -48,16 +43,7 @@ export default function App() {
     }, 3600);
   };
 
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (nextUser) => {
-      setUser(nextUser);
-      setAuthReady(true);
-    });
-    return () => unsub();
-  }, []);
-
   const refreshAll = async () => {
-    if (!auth.currentUser) return;
     setLoadingData(true);
     setErrorBanner(null);
     try {
@@ -93,10 +79,8 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (user) {
-      refreshAll();
-    }
-  }, [user]);
+    refreshAll();
+  }, []);
 
   const handleMarkPaid = async (paymentId: number) => {
     setBusyId(paymentId);
@@ -118,18 +102,6 @@ export default function App() {
     setActiveTab(tab);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
-
-  if (!authReady) {
-    return (
-      <div className="min-h-screen bg-slate-50 flex items-center justify-center text-sm text-slate-500">
-        Loading Home Saver Agent...
-      </div>
-    );
-  }
-
-  if (!user) {
-    return <SignInView />;
-  }
 
   const navItems: Array<{ key: TabKey; label: string; icon: typeof Home }> = [
     { key: 'home', label: 'Home', icon: Home },
@@ -171,11 +143,10 @@ export default function App() {
         </nav>
 
         <button
-          onClick={() => logOut()}
-          className="min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          onClick={() => handleNavigate('agent')}
+          className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer transition-colors"
         >
-          <LogOut className="w-3.5 h-3.5" />
-          Sign out
+          Ask Agent
         </button>
       </header>
 

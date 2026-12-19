@@ -1,33 +1,26 @@
 import type { Request, Response, NextFunction } from 'express';
-import type { DecodedIdToken } from 'firebase-admin/auth';
-import { adminAuth } from '../lib/firebase-admin.ts';
 
-export interface AuthRequest extends Request {
-  user?: DecodedIdToken;
+export interface RequestUser {
+  uid: string;
+  email?: string;
+  name?: string;
 }
 
-export const requireAuth = async (
+export interface AuthRequest extends Request {
+  user?: RequestUser;
+}
+
+const DEFAULT_HOUSEHOLD_USER: RequestUser = {
+  uid: 'default-household',
+  email: 'household@homesaver.local',
+  name: 'My Household',
+};
+
+export const requireAuth = (
   req: AuthRequest,
-  res: Response,
+  _res: Response,
   next: NextFunction,
-): Promise<void> => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Unauthorized: Please sign in.' });
-    return;
-  }
-
-  const token = authHeader.slice('Bearer '.length).trim();
-  if (!token) {
-    res.status(401).json({ error: 'Unauthorized: Empty sign-in token.' });
-    return;
-  }
-
-  try {
-    req.user = await adminAuth.verifyIdToken(token);
-    next();
-  } catch (error) {
-    console.error('Error verifying Firebase ID token:', error);
-    res.status(401).json({ error: 'Unauthorized: Invalid or expired session.' });
-  }
+): void => {
+  req.user = DEFAULT_HOUSEHOLD_USER;
+  next();
 };
